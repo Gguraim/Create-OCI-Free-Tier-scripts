@@ -10,6 +10,59 @@ ENV_FILE="$BASE/.env"
 D="$BASE/.oracle"
 OLD_D="$HOME/oracle"   # 이전 버전의 저장 위치
 FREE_OC=4; FREE_MEM=24
+# A1 인스턴스를 조회해서 고르게 해요. 고른 값은 PICK_ID / PICK_NAME / PICK_AD 에 넣어요
+# 반환: 0=골랐음, 2=고를 수 있는 A1 인스턴스가 없음, 1=조회 실패
+pick_instance() {
+  local J ROWS SEL SKIP=0 a b c d e f i
+  P_IDS=(); P_NAMES=(); P_ADS=(); P_INFO=()
+  echo "인스턴스를 조회하는 중..."
+  if ! J=$(oci compute instance list --compartment-id "$1" --all 2>"$D/.pick.err"); then
+    echo "인스턴스 조회에 실패했어요:"; tail -5 "$D/.pick.err"; rm -f "$D/.pick.err"; return 1
+  fi
+  rm -f "$D/.pick.err"
+  ROWS=$(printf '%s' "$J" | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+items = json.loads(raw).get("data", []) if raw else []
+live = [i for i in items if i.get("lifecycle-state") not in ("TERMINATED", "TERMINATING")]
+a1 = [i for i in live if i.get("shape") == "VM.Standard.A1.Flex"]
+for i in a1:
+    sc = i.get("shape-config") or {}
+    print("\t".join([i["id"], i.get("display-name") or "-", i.get("availability-domain") or "-",
+                     "%d" % round(sc.get("ocpus") or 0), "%d" % round(sc.get("memory-in-gbs") or 0),
+                     i.get("lifecycle-state") or "-"]))
+print("SKIPPED\t%d" % (len(live) - len(a1)))
+') || { echo "인스턴스 목록을 읽지 못했어요"; return 1; }
+  while IFS=$'\t' read -r a b c d e f; do
+    if [ "$a" = "SKIPPED" ]; then SKIP="$b"; continue; fi
+    P_IDS+=("$a"); P_NAMES+=("$b"); P_ADS+=("$c"); P_INFO+=("$d OCPU / ${e}GB, $f")
+  done <<< "$ROWS"
+  if [ "${#P_IDS[@]}" -eq 0 ]; then
+    echo "A1 인스턴스를 찾지 못했어요."
+    [ "$SKIP" -gt 0 ] && echo " ※ A1이 아닌 인스턴스 ${SKIP}개는 이 스크립트로 키울 수 없어서 뺐어요"
+    return 2
+  fi
+  echo "관리할 A1 인스턴스를 고르세요:"
+  for i in "${!P_IDS[@]}"; do echo " $((i+1))) ${P_NAMES[$i]}  (${P_INFO[$i]})"; done
+  [ "$SKIP" -gt 0 ] && echo " ※ A1이 아닌 인스턴스 ${SKIP}개는 이 스크립트로 키울 수 없어서 목록에서 뺐어요"
+  while true; do
+    read -r -p "선택 [1]: " SEL; SEL="${SEL:-1}"
+    [[ "$SEL" =~ ^[0-9]+$ ]] && [ "$SEL" -ge 1 ] && [ "$SEL" -le "${#P_IDS[@]}" ] && break
+    echo " 1~${#P_IDS[@]} 중에서 골라 주세요"
+  done
+  i=$((SEL-1))
+  case "${P_NAMES[$i]}" in
+    *[\"\$\`\\]*) echo "인스턴스 이름에 \" \$ \` \\ 문자가 있어서 쓸 수 없어요. 콘솔에서 이름을 바꾼 뒤 다시 해 주세요."; return 1 ;;
+  esac
+  PICK_ID="${P_IDS[$i]}"; PICK_NAME="${P_NAMES[$i]}"; PICK_AD="${P_ADS[$i]}"
+  echo " ✔ 선택: $PICK_NAME"
+}
+
+# .env 의 $1 값을 $2 로 바꾸거나 없으면 추가해요
+set_env_var() {
+  ( umask 177; grep -v "^$1=" "$ENV_FILE" > "$D/.env.tmp"; printf '%s="%s"\n' "$1" "$2" >> "$D/.env.tmp" ) && mv "$D/.env.tmp" "$ENV_FILE"
+}
+
 run_setup() (
 # oracle_setup.sh - 처음 쓰는 사람을 위한 설정 마법사
 ENVF="$ENV_FILE"
@@ -24,7 +77,9 @@ echo "=== OCI 서버 만들기 ==="
 echo "처음 오라클 프리티어를 만드시나요?"
 echo " 1) 네, 처음이에요"
 echo " 2) 아니요, 이미 설정했어요"
+echo " 3) 이미 인스턴스가 있어요"
 read -r -p "선택 [1]: " A; A="${A:-1}"
+MODE=new; INAME=""; [ "$A" = "3" ] && MODE=existing
 if [ "$A" = "2" ]; then
   [ -f "$ENVF" ] && { echo "설정이 이미 있어요: $ENVF"; exit 0; }
   if [ -f "$HOME/.oracle.env" ]; then
@@ -32,6 +87,15 @@ if [ "$A" = "2" ]; then
     echo "기존 설정(~/.oracle.env)을 $ENVF 로 복사했어요"; exit 0
   fi
   echo "기존 설정을 찾지 못했어요. 1번(처음)으로 진행해 주세요."; exit 1
+fi
+# 3번 + 이미 설정이 있으면: 키를 다시 넣지 않고 바로 인스턴스를 골라요
+if [ "$MODE" = existing ] && [ -f "$ENVF" ] && [ -f "$D/config" ]; then
+  . "$ENVF"; export OCI_CLI_CONFIG_FILE="$D/config"
+  pick_instance "$CID"; PRC=$?
+  [ "$PRC" -eq 2 ] && echo "새로 만들려면 ./oracle.sh setup 에서 1번을 고르세요."
+  [ "$PRC" -eq 0 ] || exit 1
+  set_env_var INSTANCE_NAME "$PICK_NAME"
+  echo " ✔ 관리할 인스턴스로 저장했어요: $PICK_NAME"; exit 10
 fi
 if [ -f "$ENVF" ]; then
   read -r -p "이미 설정이 있어요. 새로 만들까요? [y/N]: " Y
@@ -81,51 +145,68 @@ rm -f "$ERRF"
 ADS=()
 while IFS= read -r L; do [ -n "$L" ] && ADS+=("$L"); done < <(printf '%s' "$ADJ" | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)))')
 [ "${#ADS[@]}" -gt 0 ] || { echo "가용 영역 목록을 읽지 못했어요. oci 출력: $(printf '%s' "$ADJ" | head -3)"; exit 1; }
-AD="${ADS[0]}"
-if [ "${#ADS[@]}" -gt 1 ]; then
-  echo "가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:"
-  for i in "${!ADS[@]}"; do echo " $((i+1))) ${ADS[$i]}"; done
-  read -r -p "선택 [1]: " N; N="${N:-1}"
-  [[ "$N" =~ ^[0-9]+$ ]] && [ "$N" -ge 1 ] && [ "$N" -le "${#ADS[@]}" ] && AD="${ADS[$((N-1))]}"
+# 3번: 인스턴스를 고르면 가용 영역과 서브넷은 그 인스턴스 것을 써요 (네트워크를 새로 만들지 않아요)
+if [ "$MODE" = existing ]; then
+  pick_instance "$TEN"; PRC=$?
+  if [ "$PRC" -eq 0 ]; then
+    INAME="$PICK_NAME"; AD="$PICK_AD"
+    SUBNET=$(oci compute vnic-attachment list --compartment-id "$TEN" --instance-id "$PICK_ID" --query 'data[0]."subnet-id"' --raw-output 2>/dev/null)
+    [ "$SUBNET" = "null" ] && SUBNET=""
+  elif [ "$PRC" -eq 2 ]; then
+    echo "새로 만드는 쪽으로 이어서 진행할게요 (방금 넣은 키는 그대로 써요)."; MODE=new
+  else
+    exit 1
+  fi
+fi
+if [ "$MODE" = new ]; then
+  AD="${ADS[0]}"
+  if [ "${#ADS[@]}" -gt 1 ]; then
+    echo "가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:"
+    for i in "${!ADS[@]}"; do echo " $((i+1))) ${ADS[$i]}"; done
+    read -r -p "선택 [1]: " N; N="${N:-1}"
+    [[ "$N" =~ ^[0-9]+$ ]] && [ "$N" -ge 1 ] && [ "$N" -le "${#ADS[@]}" ] && AD="${ADS[$((N-1))]}"
+  fi
 fi
 echo " ✔ 가용 영역: $AD"
 mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
 [ -f "$HOME/.ssh/oracle_pz" ] || ssh-keygen -q -t rsa -b 4096 -N "" -f "$HOME/.ssh/oracle_pz" -C oracle
 [ -f "$HOME/.ssh/oracle_pz.pub" ] || ssh-keygen -y -f "$HOME/.ssh/oracle_pz" > "$HOME/.ssh/oracle_pz.pub"
 echo " ✔ 서버 접속용 SSH 키: ~/.ssh/oracle_pz"
-echo; echo "서버가 들어갈 네트워크(서브넷)를 찾는 중..."
-SUBNET=$(oci network subnet list --compartment-id "$TEN" --all --query 'data[?"lifecycle-state"==`AVAILABLE` && "prohibit-public-ip-on-vnic"==`false`].id | [0]' --raw-output 2>/dev/null)
-[ "$SUBNET" = "null" ] && SUBNET=""
-if [ -n "$SUBNET" ]; then
-  echo " ✔ 기존 공용 서브넷을 사용해요"
-else
-  echo "네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)"
-  read -r -p "서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기): " PR
-  PR="${PR#OCI_API_KEY}"; PR="${PR//[[:space:]]/}"
-  VCN=$(oci network vcn create --compartment-id "$TEN" --cidr-block 10.0.0.0/16 --display-name oracle-vcn --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
-  IGW=$(oci network internet-gateway create --compartment-id "$TEN" --vcn-id "$VCN" --is-enabled true --display-name oracle-igw --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
-  RT=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"' --raw-output)
-  SL=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-security-list-id"' --raw-output)
-  oci network route-table update --rt-id "$RT" --force --wait-for-state AVAILABLE \
-    --route-rules '[{"destination":"0.0.0.0/0","destinationType":"CIDR_BLOCK","networkEntityId":"'"$IGW"'"}]' > /dev/null || exit 1
-  # SSH(22) + OCI 기본 보안 목록에 있던 ICMP 규칙(경로 MTU 탐색용)을 함께 유지해요
-  RULES='[{"source":"0.0.0.0/0","protocol":"6","isStateless":false,"tcpOptions":{"destinationPortRange":{"min":22,"max":22}}}'
-  RULES+=',{"source":"0.0.0.0/0","protocol":"1","isStateless":false,"icmpOptions":{"type":3,"code":4}}'
-  RULES+=',{"source":"10.0.0.0/16","protocol":"1","isStateless":false,"icmpOptions":{"type":3}}'
-  if [[ "$PR" =~ ^([0-9]+)(-([0-9]+))?$ ]]; then
-    P1=$((10#${BASH_REMATCH[1]})); P2=$((10#${BASH_REMATCH[3]:-$P1}))
-    if [ "$P1" -ge 1 ] && [ "$P1" -le "$P2" ] && [ "$P2" -le 65535 ]; then
-      RULES+=',{"source":"0.0.0.0/0","protocol":"17","isStateless":false,"udpOptions":{"destinationPortRange":{"min":'"$P1"',"max":'"$P2"'}}}'
-    else
-      echo " ! UDP 포트 범위가 올바르지 않아 건너뛰어요: $PR"
+if [ "$MODE" = new ]; then
+  echo; echo "서버가 들어갈 네트워크(서브넷)를 찾는 중..."
+  SUBNET=$(oci network subnet list --compartment-id "$TEN" --all --query 'data[?"lifecycle-state"==`AVAILABLE` && "prohibit-public-ip-on-vnic"==`false`].id | [0]' --raw-output 2>/dev/null)
+  [ "$SUBNET" = "null" ] && SUBNET=""
+  if [ -n "$SUBNET" ]; then
+    echo " ✔ 기존 공용 서브넷을 사용해요"
+  else
+    echo "네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)"
+    read -r -p "서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기): " PR
+    PR="${PR#OCI_API_KEY}"; PR="${PR//[[:space:]]/}"
+    VCN=$(oci network vcn create --compartment-id "$TEN" --cidr-block 10.0.0.0/16 --display-name oracle-vcn --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
+    IGW=$(oci network internet-gateway create --compartment-id "$TEN" --vcn-id "$VCN" --is-enabled true --display-name oracle-igw --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
+    RT=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"' --raw-output)
+    SL=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-security-list-id"' --raw-output)
+    oci network route-table update --rt-id "$RT" --force --wait-for-state AVAILABLE \
+      --route-rules '[{"destination":"0.0.0.0/0","destinationType":"CIDR_BLOCK","networkEntityId":"'"$IGW"'"}]' > /dev/null || exit 1
+    # SSH(22) + OCI 기본 보안 목록에 있던 ICMP 규칙(경로 MTU 탐색용)을 함께 유지해요
+    RULES='[{"source":"0.0.0.0/0","protocol":"6","isStateless":false,"tcpOptions":{"destinationPortRange":{"min":22,"max":22}}}'
+    RULES+=',{"source":"0.0.0.0/0","protocol":"1","isStateless":false,"icmpOptions":{"type":3,"code":4}}'
+    RULES+=',{"source":"10.0.0.0/16","protocol":"1","isStateless":false,"icmpOptions":{"type":3}}'
+    if [[ "$PR" =~ ^([0-9]+)(-([0-9]+))?$ ]]; then
+      P1=$((10#${BASH_REMATCH[1]})); P2=$((10#${BASH_REMATCH[3]:-$P1}))
+      if [ "$P1" -ge 1 ] && [ "$P1" -le "$P2" ] && [ "$P2" -le 65535 ]; then
+        RULES+=',{"source":"0.0.0.0/0","protocol":"17","isStateless":false,"udpOptions":{"destinationPortRange":{"min":'"$P1"',"max":'"$P2"'}}}'
+      else
+        echo " ! UDP 포트 범위가 올바르지 않아 건너뛰어요: $PR"
+      fi
+    elif [ -n "$PR" ]; then
+      echo " ! UDP 포트 형식이 올바르지 않아 건너뛰어요: $PR"
     fi
-  elif [ -n "$PR" ]; then
-    echo " ! UDP 포트 형식이 올바르지 않아 건너뛰어요: $PR"
+    RULES+=']'
+    oci network security-list update --security-list-id "$SL" --force --wait-for-state AVAILABLE --ingress-security-rules "$RULES" > /dev/null || exit 1
+    SUBNET=$(oci network subnet create --compartment-id "$TEN" --vcn-id "$VCN" --cidr-block 10.0.0.0/24 --display-name oracle-public --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
+    echo " ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)"
   fi
-  RULES+=']'
-  oci network security-list update --security-list-id "$SL" --force --wait-for-state AVAILABLE --ingress-security-rules "$RULES" > /dev/null || exit 1
-  SUBNET=$(oci network subnet create --compartment-id "$TEN" --vcn-id "$VCN" --cidr-block 10.0.0.0/24 --display-name oracle-public --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
-  echo " ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)"
 fi
 echo; read -r -p "Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기): " HOOK
 HOOK="${HOOK#OCI_API_KEY}"; HOOK="${HOOK//[[:space:]]/}"
@@ -142,11 +223,13 @@ HOOK="$HOOK"
 OCI_CLI_CONFIG_FILE="$D/config"
 ENV
 chmod 600 "$ENVF"
+[ -n "$INAME" ] && printf 'INSTANCE_NAME="%s"\n' "$INAME" >> "$ENVF"
 echo; echo "설정 완료! $BASE 에 저장했어요:"
 echo " ├ .env          (CID, 서브넷, 웹훅 등)"
 echo " └ .oracle/"
 echo "    ├ config     (OCI 인증 정보)"
 echo "    └ oci.pem    (개인 키, 권한 600)"
+if [ -n "$INAME" ]; then echo " ✔ 관리할 인스턴스: $INAME"; exit 10; fi
 echo "이제 서버 사양을 고르세요."
 )
 
@@ -158,19 +241,20 @@ if [ ! -f "$ENV_FILE" ] && [ -f "$OLD_D/.env" ]; then
   for f in config oci.pem; do [ -f "$OLD_D/$f" ] && cp -p "$OLD_D/$f" "$D/$f"; done
   echo "이전 설정($OLD_D)을 이 폴더로 복사했어요. 잘 동작하면 $OLD_D 폴더는 지워도 돼요."
 fi
+# 폴더를 옮겨도 동작하도록 config의 키 경로를 현재 폴더 기준으로 맞춰요
+if [ -f "$D/config" ] && [ -f "$D/oci.pem" ] && ! grep -qxF "key_file=$D/oci.pem" "$D/config"; then
+  ( umask 177; awk -v k="key_file=$D/oci.pem" '/^key_file=/{print k; next} {print}' "$D/config" > "$D/config.tmp" ) && mv "$D/config.tmp" "$D/config"
+fi
+PICKED=""
 if [ "$1" = "setup" ] || { [ ! -f "$ENV_FILE" ] && [ -t 0 ]; }; then
-  run_setup || exit 1
+  run_setup; RC=$?
+  [ "$RC" -eq 10 ] && PICKED=1   # 3번에서 인스턴스를 골랐어요
+  { [ "$RC" -eq 0 ] || [ "$RC" -eq 10 ]; } || exit 1
   [ "$1" = "setup" ] && exit 0
 fi
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 [ -n "$OCI_CLI_CONFIG_FILE" ] && export OCI_CLI_CONFIG_FILE
-# 폴더를 옮겨도 동작하도록 config와 키 경로를 현재 폴더 기준으로 맞춰요
-if [ -f "$D/config" ]; then
-  OCI_CLI_CONFIG_FILE="$D/config"; export OCI_CLI_CONFIG_FILE
-  if [ -f "$D/oci.pem" ] && ! grep -qxF "key_file=$D/oci.pem" "$D/config"; then
-    ( umask 177; awk -v k="key_file=$D/oci.pem" '/^key_file=/{print k; next} {print}' "$D/config" > "$D/config.tmp" ) && mv "$D/config.tmp" "$D/config"
-  fi
-fi
+[ -f "$D/config" ] && { OCI_CLI_CONFIG_FILE="$D/config"; export OCI_CLI_CONFIG_FILE; }
 
 dpost() {
   [ -z "$HOOK" ] && return 0
@@ -361,8 +445,10 @@ esac
 [ -z "$CID" ] && { echo "CID 값이 비어 있어요 ($ENV_FILE)"; exit 1; }
 
 OCPUS="${1:-}"; MEM_GB="${2:-}"; BOOT_GB="${3:-}"; NAME="${4:-}"; GROW="${5:-}"
-[ -z "$NAME" ] && read -r -p "인스턴스 이름 [free-a1]: " NAME
-NAME="${NAME:-free-a1}"
+DEF_NAME="${INSTANCE_NAME:-free-a1}"   # 3번에서 고른 인스턴스가 있으면 그게 기본값이에요
+[ -z "$NAME" ] && [ -n "$PICKED" ] && NAME="$DEF_NAME"
+[ -z "$NAME" ] && read -r -p "인스턴스 이름 [$DEF_NAME]: " NAME
+NAME="${NAME:-$DEF_NAME}"
 
 EXIST=$(find_instance "$NAME")
 if [ -n "$EXIST" ]; then

@@ -14,6 +14,7 @@ $OldDir = Join-Path $HOME 'oracle'   # 이전 버전의 저장 위치
 $FREE_OC = 4; $FREE_MEM = 24; $FREE_BOOT = 200
 $script:C = @{}
 $script:MsgId = ''
+$script:Picked = $false   # 3번에서 인스턴스를 골랐는지
 $Utf8 = New-Object Text.UTF8Encoding $false
 
 function Lock-File($p) { & icacls $p /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null }
@@ -66,6 +67,42 @@ function Dpost([string]$text) {
 }
 function Notify([string]$text) { $save = $script:MsgId; $script:MsgId = ''; Dpost $text; $script:MsgId = $save }
 
+# A1 인스턴스를 조회해서 고르게 해요. 반환: @{Id; Name; Ad} / 'none'(고를 수 있는 A1 인스턴스 없음) / $null(조회 실패)
+function Pick-Instance([string]$cid) {
+  Write-Host '인스턴스를 조회하는 중...'
+  $r = Invoke-Oci @('compute', 'instance', 'list', '--compartment-id', $cid, '--all')
+  if ($r.Code -ne 0) { Write-Host '인스턴스 조회에 실패했어요:'; Write-Host (($r.Out -split "`n" | Select-Object -Last 5) -join "`n"); return $null }
+  $j = ParseJson $r.Out
+  $live = @(); if ($j -and $j.data) { $live = @($j.data | Where-Object { $_.'lifecycle-state' -ne 'TERMINATED' -and $_.'lifecycle-state' -ne 'TERMINATING' }) }
+  $a1 = @($live | Where-Object { $_.shape -eq 'VM.Standard.A1.Flex' })
+  $skip = $live.Count - $a1.Count
+  if ($a1.Count -eq 0) {
+    Write-Host 'A1 인스턴스를 찾지 못했어요.'
+    if ($skip -gt 0) { Write-Host " ※ A1이 아닌 인스턴스 ${skip}개는 이 스크립트로 키울 수 없어서 뺐어요" }
+    return 'none'
+  }
+  Write-Host '관리할 A1 인스턴스를 고르세요:'
+  for ($i = 0; $i -lt $a1.Count; $i++) {
+    $sc = $a1[$i].'shape-config'
+    $oc = [int][math]::Round([double]$sc.ocpus); $mem = [int][math]::Round([double]$sc.'memory-in-gbs')
+    Write-Host (' {0}) {1}  ({2} OCPU / {3}GB, {4})' -f ($i + 1), $a1[$i].'display-name', $oc, $mem, $a1[$i].'lifecycle-state')
+  }
+  if ($skip -gt 0) { Write-Host " ※ A1이 아닌 인스턴스 ${skip}개는 이 스크립트로 키울 수 없어서 목록에서 뺐어요" }
+  while ($true) {
+    $n = Read-Host '선택 [1]'; if (-not $n) { $n = '1' }
+    if ($n -match '^\d{1,4}$' -and [int]$n -ge 1 -and [int]$n -le $a1.Count) { break }
+    Write-Host " 1~$($a1.Count) 중에서 골라 주세요"
+  }
+  $p = $a1[[int]$n - 1]
+  Write-Host " ✔ 선택: $($p.'display-name')"
+  return @{ Id = [string]$p.id; Name = [string]$p.'display-name'; Ad = [string]$p.'availability-domain' }
+}
+# .env 의 $k 값을 $v 로 바꾸거나 없으면 추가해요
+function Set-EnvVar([string]$k, [string]$v) {
+  $lines = @(); if (Test-Path $EnvFile) { $lines = @(Get-Content -LiteralPath $EnvFile -Encoding UTF8 | Where-Object { $_ -notmatch ('^' + [regex]::Escape($k) + '=') }) }
+  Save-Text $EnvFile ((($lines + "$k=`"$v`"") -join "`n") + "`n")
+}
+
 function Run-Setup {
   if (-not (Get-Command oci -ErrorAction SilentlyContinue)) {
     Write-Host 'OCI CLI(oci 명령)가 설치되어 있지 않아요. PowerShell에서 아래를 실행해 설치하세요:'
@@ -78,10 +115,23 @@ function Run-Setup {
   Write-Host '처음 오라클 프리티어를 만드시나요?'
   Write-Host ' 1) 네, 처음이에요'
   Write-Host ' 2) 아니요, 이미 설정했어요'
+  Write-Host ' 3) 이미 인스턴스가 있어요'
   $a = Read-Host '선택 [1]'; if (-not $a) { $a = '1' }
+  $mode = 'new'; $iname = ''; if ($a -eq '3') { $mode = 'existing' }
   if ($a -eq '2') {
     if (Test-Path $EnvFile) { Write-Host "설정이 이미 있어요: $EnvFile"; return $true }
     Write-Host '기존 설정을 찾지 못했어요. 1번(처음)으로 진행해 주세요.'; return $false
+  }
+  # 3번 + 이미 설정이 있으면: 키를 다시 넣지 않고 바로 인스턴스를 골라요
+  if ($mode -eq 'existing' -and (Test-Path $EnvFile) -and (Test-Path (Join-Path $Dir 'config'))) {
+    Load-Env
+    $pick = Pick-Instance $script:C['CID']
+    if ($pick -is [hashtable]) {
+      Set-EnvVar 'INSTANCE_NAME' $pick.Name
+      Write-Host " ✔ 관리할 인스턴스로 저장했어요: $($pick.Name)"; $script:Picked = $true; return $true
+    }
+    if ($pick -eq 'none') { Write-Host '새로 만들려면 .\oracle.ps1 setup 에서 1번을 고르세요.' }
+    return $false
   }
   if (Test-Path $EnvFile) {
     $y = Read-Host '이미 설정이 있어요. 새로 만들까요? [y/N]'
@@ -133,12 +183,24 @@ function Run-Setup {
   }
   $ads = @($j.data | ForEach-Object { $_.name })
   if ($ads.Count -eq 0 -or -not $ads[0]) { Write-Host '가용 영역 목록을 읽지 못했어요.'; return $false }
-  $ad = $ads[0]
-  if ($ads.Count -gt 1) {
-    Write-Host '가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:'
-    for ($i = 0; $i -lt $ads.Count; $i++) { Write-Host (' ' + ($i + 1) + ') ' + $ads[$i]) }
-    $n = Read-Host '선택 [1]'
-    if ($n -match '^\d+$' -and [int]$n -ge 1 -and [int]$n -le $ads.Count) { $ad = $ads[[int]$n - 1] }
+  # 3번: 인스턴스를 고르면 가용 영역과 서브넷은 그 인스턴스 것을 써요 (네트워크를 새로 만들지 않아요)
+  if ($mode -eq 'existing') {
+    $pick = Pick-Instance $ten
+    if ($pick -is [hashtable]) {
+      $iname = $pick.Name; $ad = $pick.Ad
+      $v = Invoke-Oci @('compute', 'vnic-attachment', 'list', '--compartment-id', $ten, '--instance-id', $pick.Id); $vj = ParseJson $v.Out
+      $sub = ''; if ($vj -and $vj.data) { $sub = [string]$vj.data[0].'subnet-id' }
+    } elseif ($pick -eq 'none') { Write-Host '새로 만드는 쪽으로 이어서 진행할게요 (방금 넣은 키는 그대로 써요).'; $mode = 'new' }
+    else { return $false }
+  }
+  if ($mode -eq 'new') {
+    $ad = $ads[0]
+    if ($ads.Count -gt 1) {
+      Write-Host '가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:'
+      for ($i = 0; $i -lt $ads.Count; $i++) { Write-Host (' ' + ($i + 1) + ') ' + $ads[$i]) }
+      $n = Read-Host '선택 [1]'
+      if ($n -match '^\d+$' -and [int]$n -ge 1 -and [int]$n -le $ads.Count) { $ad = $ads[[int]$n - 1] }
+    }
   }
   Write-Host " ✔ 가용 영역: $ad"
   $sshDir = Join-Path $HOME '.ssh'; New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
@@ -151,58 +213,61 @@ function Run-Setup {
   }
   if (-not (Test-Path ($priv + '.pub'))) { Write-Host 'SSH 키 생성에 실패했어요. Windows의 "선택적 기능"에서 OpenSSH 클라이언트를 설치해 주세요.'; return $false }
   Write-Host " ✔ 서버 접속용 SSH 키: $priv"
-  Write-Host ''; Write-Host '서버가 들어갈 네트워크(서브넷)를 찾는 중...'
-  $sub = ''
-  $r = Invoke-Oci @('network', 'subnet', 'list', '--compartment-id', $ten, '--all'); $j = ParseJson $r.Out
-  if ($j -and $j.data) {
-    $m = @($j.data | Where-Object { $_.'lifecycle-state' -eq 'AVAILABLE' -and $_.'prohibit-public-ip-on-vnic' -eq $false })
-    if ($m.Count -gt 0) { $sub = $m[0].id }
-  }
-  if ($sub) { Write-Host ' ✔ 기존 공용 서브넷을 사용해요' }
-  else {
-    Write-Host '네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)'
-    $pr = Read-Host '서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기)'
-    $pr = ([string]$pr -replace '^OCI_API_KEY', '' -replace '\s', '')
-    $r = Invoke-Oci @('network', 'vcn', 'create', '--compartment-id', $ten, '--cidr-block', '10.0.0.0/16', '--display-name', 'oracle-vcn', '--wait-for-state', 'AVAILABLE')
-    $vcn = (ParseJson $r.Out).data; if (-not $vcn) { Write-Host $r.Out; return $false }
-    $r = Invoke-Oci @('network', 'internet-gateway', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--is-enabled', 'true', '--display-name', 'oracle-igw', '--wait-for-state', 'AVAILABLE')
-    $igw = (ParseJson $r.Out).data; if (-not $igw) { Write-Host $r.Out; return $false }
-    $route = Json-Arg (@(, @{ destination = '0.0.0.0/0'; destinationType = 'CIDR_BLOCK'; networkEntityId = $igw.id }))
-    $r = Invoke-Oci @('network', 'route-table', 'update', '--rt-id', $vcn.'default-route-table-id', '--route-rules', $route, '--force', '--wait-for-state', 'AVAILABLE')
-    Remove-JsonArg $route
-    if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
-    # SSH(22) + OCI 기본 보안 목록에 있던 ICMP 규칙(경로 MTU 탐색용)을 함께 유지해요
-    $rules = @(
-      @{ source = '0.0.0.0/0'; protocol = '6'; isStateless = $false; tcpOptions = @{ destinationPortRange = @{ min = 22; max = 22 } } },
-      @{ source = '0.0.0.0/0'; protocol = '1'; isStateless = $false; icmpOptions = @{ type = 3; code = 4 } },
-      @{ source = '10.0.0.0/16'; protocol = '1'; isStateless = $false; icmpOptions = @{ type = 3 } }
-    )
-    if ($pr -match '^(\d{1,5})(-(\d{1,5}))?$') {
-      $p1 = [int]$Matches[1]; $p2 = $p1; if ($Matches[3]) { $p2 = [int]$Matches[3] }
-      if ($p1 -ge 1 -and $p1 -le $p2 -and $p2 -le 65535) {
-        $rules += @{ source = '0.0.0.0/0'; protocol = '17'; isStateless = $false; udpOptions = @{ destinationPortRange = @{ min = $p1; max = $p2 } } }
-      } else { Write-Host " ! UDP 포트 범위가 올바르지 않아 건너뛰어요: $pr" }
-    } elseif ($pr) { Write-Host " ! UDP 포트 형식이 올바르지 않아 건너뛰어요: $pr" }
-    $ing = Json-Arg $rules
-    $r = Invoke-Oci @('network', 'security-list', 'update', '--security-list-id', $vcn.'default-security-list-id', '--ingress-security-rules', $ing, '--force', '--wait-for-state', 'AVAILABLE')
-    Remove-JsonArg $ing
-    if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
-    $r = Invoke-Oci @('network', 'subnet', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--cidr-block', '10.0.0.0/24', '--display-name', 'oracle-public', '--wait-for-state', 'AVAILABLE')
-    $s = (ParseJson $r.Out).data; if (-not $s) { Write-Host $r.Out; return $false }
-    $sub = $s.id
-    Write-Host ' ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)'
+  if ($mode -eq 'new') {
+    Write-Host ''; Write-Host '서버가 들어갈 네트워크(서브넷)를 찾는 중...'
+    $sub = ''
+    $r = Invoke-Oci @('network', 'subnet', 'list', '--compartment-id', $ten, '--all'); $j = ParseJson $r.Out
+    if ($j -and $j.data) {
+      $m = @($j.data | Where-Object { $_.'lifecycle-state' -eq 'AVAILABLE' -and $_.'prohibit-public-ip-on-vnic' -eq $false })
+      if ($m.Count -gt 0) { $sub = $m[0].id }
+    }
+    if ($sub) { Write-Host ' ✔ 기존 공용 서브넷을 사용해요' }
+    else {
+      Write-Host '네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)'
+      $pr = Read-Host '서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기)'
+      $pr = ([string]$pr -replace '^OCI_API_KEY', '' -replace '\s', '')
+      $r = Invoke-Oci @('network', 'vcn', 'create', '--compartment-id', $ten, '--cidr-block', '10.0.0.0/16', '--display-name', 'oracle-vcn', '--wait-for-state', 'AVAILABLE')
+      $vcn = (ParseJson $r.Out).data; if (-not $vcn) { Write-Host $r.Out; return $false }
+      $r = Invoke-Oci @('network', 'internet-gateway', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--is-enabled', 'true', '--display-name', 'oracle-igw', '--wait-for-state', 'AVAILABLE')
+      $igw = (ParseJson $r.Out).data; if (-not $igw) { Write-Host $r.Out; return $false }
+      $route = Json-Arg (@(, @{ destination = '0.0.0.0/0'; destinationType = 'CIDR_BLOCK'; networkEntityId = $igw.id }))
+      $r = Invoke-Oci @('network', 'route-table', 'update', '--rt-id', $vcn.'default-route-table-id', '--route-rules', $route, '--force', '--wait-for-state', 'AVAILABLE')
+      Remove-JsonArg $route
+      if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
+      # SSH(22) + OCI 기본 보안 목록에 있던 ICMP 규칙(경로 MTU 탐색용)을 함께 유지해요
+      $rules = @(
+        @{ source = '0.0.0.0/0'; protocol = '6'; isStateless = $false; tcpOptions = @{ destinationPortRange = @{ min = 22; max = 22 } } },
+        @{ source = '0.0.0.0/0'; protocol = '1'; isStateless = $false; icmpOptions = @{ type = 3; code = 4 } },
+        @{ source = '10.0.0.0/16'; protocol = '1'; isStateless = $false; icmpOptions = @{ type = 3 } }
+      )
+      if ($pr -match '^(\d{1,5})(-(\d{1,5}))?$') {
+        $p1 = [int]$Matches[1]; $p2 = $p1; if ($Matches[3]) { $p2 = [int]$Matches[3] }
+        if ($p1 -ge 1 -and $p1 -le $p2 -and $p2 -le 65535) {
+          $rules += @{ source = '0.0.0.0/0'; protocol = '17'; isStateless = $false; udpOptions = @{ destinationPortRange = @{ min = $p1; max = $p2 } } }
+        } else { Write-Host " ! UDP 포트 범위가 올바르지 않아 건너뛰어요: $pr" }
+      } elseif ($pr) { Write-Host " ! UDP 포트 형식이 올바르지 않아 건너뛰어요: $pr" }
+      $ing = Json-Arg $rules
+      $r = Invoke-Oci @('network', 'security-list', 'update', '--security-list-id', $vcn.'default-security-list-id', '--ingress-security-rules', $ing, '--force', '--wait-for-state', 'AVAILABLE')
+      Remove-JsonArg $ing
+      if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
+      $r = Invoke-Oci @('network', 'subnet', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--cidr-block', '10.0.0.0/24', '--display-name', 'oracle-public', '--wait-for-state', 'AVAILABLE')
+      $s = (ParseJson $r.Out).data; if (-not $s) { Write-Host $r.Out; return $false }
+      $sub = $s.id
+      Write-Host ' ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)'
+    }
   }
   Write-Host ''; $hook = Read-Host 'Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기)'
   $hook = ([string]$hook -replace '^OCI_API_KEY', '' -replace '\s', '')
   if ($hook -and $hook -notlike 'https://*') { Write-Host " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $EnvFile 의 HOOK 에 넣을 수 있어요)"; $hook = '' }
   $envText = "CID=`"$ten`"`nAD=`"$ad`"`nSUBNET_ID=`"$sub`"`nSSH_KEY_FILE=`"$($priv + '.pub')`"`nHOOK=`"$hook`"`nOCI_CLI_CONFIG_FILE=`"$conf`"`n"
+  if ($iname) { $envText += "INSTANCE_NAME=`"$iname`"`n" }
   Save-Text $EnvFile $envText; Lock-File $EnvFile
   Write-Host ''; Write-Host "설정 완료! $PSScriptRoot 에 저장했어요:"
   Write-Host ' ├ .env          (CID, 서브넷, 웹훅 등)'
   Write-Host ' └ .oracle\'
   Write-Host '    ├ config     (OCI 인증 정보)'
   Write-Host '    └ oci.pem    (개인 키)'
-  Write-Host '이제 서버 사양을 고르세요.'
+  if ($iname) { Write-Host " ✔ 관리할 인스턴스: $iname"; $script:Picked = $true } else { Write-Host '이제 서버 사양을 고르세요.' }
   return $true
 }
 
@@ -382,9 +447,11 @@ switch ($cmd) {
   '__grow' { if (Grow-Max ([string]$args[1])) { exit 0 } else { exit 1 } }
 }
 
+$defName = 'free-a1'; if ($script:C['INSTANCE_NAME']) { $defName = $script:C['INSTANCE_NAME'] }   # 3번에서 고른 인스턴스가 있으면 그게 기본값이에요
 $name = ''; if ($args.Count -ge 4) { $name = [string]$args[3] }
-if (-not $name) { $name = Read-Host '인스턴스 이름 [free-a1]' }
-if (-not $name) { $name = 'free-a1' }
+if (-not $name -and $script:Picked) { $name = $defName }
+if (-not $name) { $name = Read-Host "인스턴스 이름 [$defName]" }
+if (-not $name) { $name = $defName }
 $exist = Find-Instance $name
 if ($exist) {
   $d = Get-Inst $exist; $b = Get-Boot $exist
