@@ -1,0 +1,80 @@
+# Oracle Cloud 무료 서버(A1) 생성·확장 도우미
+
+Oracle Cloud **Always Free**의 ARM 서버(`VM.Standard.A1.Flex`)를 질문에 답하는 것만으로 만들고 키워 주는 스크립트예요.
+무료 서버는 자리가 부족해서(`Out of host capacity`) 생성이 자주 실패해요. 이 스크립트는 **자리가 날 때까지 알아서 재시도**하고, Discord로 진행 상황을 알려 줘요.
+
+## 하는 일
+
+- **처음 쓰는 사람용 설정 마법사**: API 키를 어디서 받는지 안내하고, 서브넷(네트워크)·SSH 키·가용 영역을 자동으로 만들거나 찾아요.
+- **무료 한도 보호**: 최대 4 OCPU / 24GB RAM / 부트 볼륨 200GB를 넘는 값은 거절해요.
+- **추천 사양 제시**: 빨리 만들려면 2 OCPU / 12GB / 부트 50 또는 100GB를 추천해요.
+- **생성 후 자동 확장(선택)**: 먼저 작게 만든 뒤 최대치(4 / 24GB / 200GB)로 키울지 미리 물어봐요.
+- **다시 실행하면**: 같은 이름의 서버가 있으면 새로 만들지 않고, 현재 사양을 보여 준 뒤 키울지 한 번 물어봐요.
+- 질문이 끝나면 **백그라운드**로 돌아가요. Discord 알림은 선택이에요(메시지 한 개를 계속 수정해요).
+
+## 준비물
+
+1. 오라클 클라우드 계정(무료 가입) — <https://cloud.oracle.com>
+2. OCI CLI (`oci` 명령). 없으면 마법사가 설치 방법을 알려 줘요.
+3. `python3`와 `curl` (Linux / macOS)
+
+## 사용법
+
+### Linux / macOS
+
+```bash
+git clone <이 저장소 주소>
+cd <폴더>
+chmod +x oracle.sh
+./oracle.sh
+```
+
+- macOS는 `python3`가 없으면 `xcode-select --install` 또는 `brew install python`이 필요해요. OCI CLI는 `brew install oci-cli`로 설치할 수 있어요.
+- 로그 보기: `tail -f ~/oracle.log` (키우기는 `~/resize.log`)
+- 중단: `pkill -f oracle.sh`
+
+### Windows (PowerShell)
+
+```powershell
+git clone <이 저장소 주소>
+cd <폴더>
+powershell -ExecutionPolicy Bypass -File .\oracle.ps1
+```
+
+- **Windows Terminal + PowerShell 5.1 이상**을 권장해요. SSH 키 생성에 Windows 기본 OpenSSH 클라이언트가 필요해요.
+- 백그라운드로 도는 동안 PC를 켜 두세요(절전/종료되면 멈춰요).
+- 로그 보기: `Get-Content $HOME\oracle.log -Wait -Tail 20`
+- ⚠️ Windows 버전은 아직 실제 환경에서 충분히 테스트되지 않았어요. 문제가 생기면 이슈로 알려 주세요.
+- WSL을 쓰면 Linux용 `oracle.sh`를 그대로 쓸 수 있어요.
+
+## 처음 실행하면
+
+1. "처음 오라클 프리티어를 만드시나요?"에서 **1**을 고르면 마법사가 시작돼요.
+2. 오라클 콘솔의 **내 프로필 → API 키 → API 키 추가 → API 키 쌍 생성 → 개인 키 다운로드 → 추가**를 누르면 **구성 파일 미리보기**가 나와요. 그 내용 전체를 붙여 넣으세요.
+3. 다운로드한 개인 키(`.pem`) 내용을 붙여 넣으세요.
+4. 서브넷이 없으면 인터넷 연결이 포함된 네트워크를 자동으로 만들어요(SSH 22번 포트는 열려요).
+5. 설정은 `~/oracle/` 폴더(Windows는 `%USERPROFILE%\oracle`)에 저장돼요.
+
+설정을 다시 하려면 `./oracle.sh setup` (Windows는 `.\oracle.ps1 setup`).
+
+## 알아 둘 점
+
+- **부트 볼륨은 OCI 쪽만 늘어나요.** 확장 후 서버 안에서 `growpart`, `resize2fs`를 직접 실행해야 실제 용량이 커져요(실행할 명령은 로그와 Discord에 나와요).
+- 사양을 바꾸면 서버가 **재부팅**돼요.
+- 부트 볼륨은 **줄일 수 없어요**. 무료 한도(200GB)는 부트 볼륨만으로 모두 찰 수 있어요.
+- 한도를 넘으면 과금될 수 있어요(특히 유료 전환한 계정). 사용량은 직접 확인하세요.
+- **오라클 콘솔의 "부트 볼륨 바꾸기"에서 기존 볼륨을 삭제하면 데이터가 사라져요.** 이 스크립트는 그 기능을 쓰지 않아요.
+
+## 보안
+
+- `~/oracle/.env`, `config`, `oci.pem`에는 **비밀 정보**가 들어 있어요. 절대 공유하거나 깃허브에 올리지 마세요(`.gitignore`에 이미 제외돼 있어요).
+- 개인 키와 Discord 웹훅 주소는 터미널에만 붙여 넣고 채팅·이슈에 올리지 마세요. 노출되면 콘솔에서 API 키를 삭제하고 웹훅을 다시 만드세요.
+
+## 파일
+
+| 파일 | 설명 |
+| --- | --- |
+| `oracle.sh` | Linux / macOS용 (macOS 기본 bash 3.2를 고려해 작성) |
+| `oracle.ps1` | Windows PowerShell용 |
+
+> 이 스크립트는 비공식 도구이며 Oracle과 무관해요. 사용으로 생기는 비용과 문제는 사용자 책임이에요.

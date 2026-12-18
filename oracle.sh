@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# oracle.sh - Oracle Cloud 무료(Always Free) A1 서버 생성/확장 도우미 (Linux / macOS)
+# 사용법: ./oracle.sh        (처음이면 설정 마법사가 먼저 실행돼요)
+#         ./oracle.sh setup  (설정을 다시 하고 싶을 때)
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+export PATH="$HOME/bin:$HOME/oci-env/bin:$HOME/lib/oracle-cli/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+ENV_FILE="$HOME/oracle/.env"
+FREE_OC=4; FREE_MEM=24
+run_setup() (
+# oracle_setup.sh - 처음 쓰는 사람을 위한 설정 마법사
+D="$HOME/oracle"; ENVF="$D/.env"
+export OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING=True
+command -v oci >/dev/null || {
+  echo "OCI CLI(oci 명령)가 설치되어 있지 않아요. 먼저 설치해 주세요:"
+  if [ "$(uname -s)" = "Darwin" ]; then echo "  brew install oci-cli"; fi
+  echo '  bash -c "$(curl -L https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.sh)"'
+  echo "설치 후 터미널을 다시 열고 oracle.sh를 실행하세요."; exit 1; }
+mkdir -p "$D"; chmod 700 "$D"
+echo "=== OCI 서버 만들기 ==="
+echo "처음 오라클 프리티어를 만드시나요?"
+echo " 1) 네, 처음이에요"
+echo " 2) 아니요, 이미 설정했어요"
+read -r -p "선택 [1]: " A; A="${A:-1}"
+if [ "$A" = "2" ]; then
+  [ -f "$ENVF" ] && { echo "설정이 이미 있어요: $ENVF"; exit 0; }
+  if [ -f "$HOME/.oracle.env" ] && [ ! -L "$HOME/.oracle.env" ]; then
+    mv "$HOME/.oracle.env" "$ENVF"; chmod 600 "$ENVF"; ln -s "$ENVF" "$HOME/.oracle.env"
+    echo "기존 설정을 $ENVF 로 옮겼어요 (옛 경로도 그대로 동작해요)"; exit 0
+  fi
+  echo "기존 설정을 찾지 못했어요. 1번(처음)으로 진행해 주세요."; exit 1
+fi
+if [ -f "$ENVF" ]; then
+  read -r -p "이미 설정이 있어요. 새로 만들까요? [y/N]: " Y
+  [ "$Y" = "y" ] || [ "$Y" = "Y" ] || exit 0
+fi
+echo; echo "[1/3] API 키 만들기 (오라클 콘솔에서)"
+echo " 1. cloud.oracle.com 로그인"
+echo " 2. 오른쪽 위 사람 아이콘 → 내 프로필"
+echo " 3. 왼쪽 아래 'API 키' → 'API 키 추가'"
+echo " 4. 'API 키 쌍 생성' → '개인 키 다운로드' (파일은 보관만 하세요)"
+echo " 5. '추가'를 누르면 나오는 '구성 파일 미리보기' 전체를 복사"
+echo "※ 키와 구성 내용은 이 화면에만 붙여 넣으세요. 채팅에는 올리지 마세요."
+echo; echo "[2/3] 구성 내용을 붙여 넣고, 빈 줄을 한 번 더 Enter 하세요"
+CFG=""
+while IFS= read -r L; do
+  L="${L%$'\r'}"
+  if [ -z "$L" ]; then [ -n "$CFG" ] && break; continue; fi
+  CFG+="$L"$'\n'
+done
+getv() { printf '%s\n' "$CFG" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" | head -1 | tr -d ' \r'; }
+USR=$(getv user); FP=$(getv fingerprint); TEN=$(getv tenancy); REG=$(getv region)
+case "$USR" in ocid1.user*) ;; *) echo "user 값을 못 찾았어요. 구성 미리보기를 전체 복사했는지 확인해 주세요."; exit 1;; esac
+case "$TEN" in ocid1.tenancy*) ;; *) echo "tenancy 값을 못 찾았어요."; exit 1;; esac
+{ [ -n "$FP" ] && [ -n "$REG" ]; } || { echo "fingerprint 또는 region 값을 못 찾았어요."; exit 1; }
+echo " ✔ 확인: 리전 $REG"
+echo; echo "[3/3] 개인 키(.pem 파일 내용)를 붙여 넣으세요 (END 줄에서 자동 종료)"
+KEY=""
+while IFS= read -r L; do
+  L="${L%$'\r'}"; [ -z "$L" ] && continue
+  KEY+="$L"$'\n'
+  case "$L" in -----END*PRIVATE\ KEY-----*) break;; esac
+done
+printf '%s' "$KEY" | head -1 | grep -q 'BEGIN' || { echo "개인 키 형식이 아니에요 (-----BEGIN ... 으로 시작해야 해요)"; exit 1; }
+( umask 177; printf '%s' "$KEY" > "$D/oci.pem" )
+chmod 600 "$D/oci.pem"
+printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' "$USR" "$FP" "$TEN" "$REG" "$D/oci.pem" > "$D/config"
+chmod 600 "$D/config"
+export OCI_CLI_CONFIG_FILE="$D/config"
+echo " ✔ 키 저장 완료. 인증 확인 중..."
+if ! ADJ=$(oci iam availability-domain list --compartment-id "$TEN" --query 'data[].name' 2>&1); then
+  echo "인증에 실패했어요. 구성/키가 같은 API 키의 것인지 확인해 주세요:"; echo "$ADJ" | tail -5; exit 1
+fi
+ADS=()
+while IFS= read -r L; do [ -n "$L" ] && ADS+=("$L"); done < <(printf '%s' "$ADJ" | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)))')
+AD="${ADS[0]}"
+if [ "${#ADS[@]}" -gt 1 ]; then
+  echo "가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:"
+  for i in "${!ADS[@]}"; do echo " $((i+1))) ${ADS[$i]}"; done
+  read -r -p "선택 [1]: " N; N="${N:-1}"
+  [[ "$N" =~ ^[0-9]+$ ]] && [ "$N" -ge 1 ] && [ "$N" -le "${#ADS[@]}" ] && AD="${ADS[$((N-1))]}"
+fi
+echo " ✔ 가용 영역: $AD"
+mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+[ -f "$HOME/.ssh/oracle_pz" ] || ssh-keygen -q -t rsa -b 4096 -N "" -f "$HOME/.ssh/oracle_pz" -C oracle
+[ -f "$HOME/.ssh/oracle_pz.pub" ] || ssh-keygen -y -f "$HOME/.ssh/oracle_pz" > "$HOME/.ssh/oracle_pz.pub"
+echo " ✔ 서버 접속용 SSH 키: ~/.ssh/oracle_pz"
+echo; echo "서버가 들어갈 네트워크(서브넷)를 찾는 중..."
+SUBNET=$(oci network subnet list --compartment-id "$TEN" --query 'data[?"lifecycle-state"==`AVAILABLE` && "prohibit-public-ip-on-vnic"==`false`].id | [0]' --raw-output 2>/dev/null)
+[ "$SUBNET" = "null" ] && SUBNET=""
+if [ -n "$SUBNET" ]; then
+  echo " ✔ 기존 공용 서브넷을 사용해요"
+else
+  echo "네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)"
+  read -r -p "서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기): " PR
+  VCN=$(oci network vcn create --compartment-id "$TEN" --cidr-block 10.0.0.0/16 --display-name oracle-vcn --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
+  IGW=$(oci network internet-gateway create --compartment-id "$TEN" --vcn-id "$VCN" --is-enabled true --display-name oracle-igw --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
+  RT=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"' --raw-output)
+  SL=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-security-list-id"' --raw-output)
+  oci network route-table update --rt-id "$RT" --force --wait-for-state AVAILABLE \
+    --route-rules '[{"destination":"0.0.0.0/0","destinationType":"CIDR_BLOCK","networkEntityId":"'"$IGW"'"}]' > /dev/null || exit 1
+  RULES='[{"source":"0.0.0.0/0","protocol":"6","isStateless":false,"tcpOptions":{"destinationPortRange":{"min":22,"max":22}}}'
+  if [[ "$PR" =~ ^([0-9]+)(-([0-9]+))?$ ]]; then
+    P1="${BASH_REMATCH[1]}"; P2="${BASH_REMATCH[3]:-$P1}"
+    RULES+=',{"source":"0.0.0.0/0","protocol":"17","isStateless":false,"udpOptions":{"destinationPortRange":{"min":'"$P1"',"max":'"$P2"'}}}'
+  fi
+  RULES+=']'
+  oci network security-list update --security-list-id "$SL" --force --wait-for-state AVAILABLE --ingress-security-rules "$RULES" > /dev/null || exit 1
+  SUBNET=$(oci network subnet create --compartment-id "$TEN" --vcn-id "$VCN" --cidr-block 10.0.0.0/24 --display-name oracle-public --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
+  echo " ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)"
+fi
+echo; read -r -p "Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기): " HOOK
+cat > "$ENVF" <<ENV
+CID="$TEN"
+AD="$AD"
+SUBNET_ID="$SUBNET"
+SSH_KEY_FILE="$HOME/.ssh/oracle_pz.pub"
+HOOK="$HOOK"
+OCI_CLI_CONFIG_FILE="$D/config"
+ENV
+chmod 600 "$ENVF"
+[ -e "$HOME/.oracle.env" ] && [ ! -L "$HOME/.oracle.env" ] && mv "$HOME/.oracle.env" "$HOME/.oracle.env.bak"
+ln -sf "$ENVF" "$HOME/.oracle.env"
+echo; echo "설정 완료! ~/oracle/ 폴더에 저장했어요:"
+echo " ├ .env    (CID, 서브넷 등)"
+echo " ├ config  (OCI 인증 정보)"
+echo " └ oci.pem (개인 키, 권한 600)"
+echo "이제 서버 사양을 고르세요."
+)
+
+if [ "$1" = "setup" ] || { [ ! -f "$ENV_FILE" ] && [ -t 0 ]; }; then
+  run_setup || exit 1
+  [ "$1" = "setup" ] && exit 0
+fi
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
+[ -n "$OCI_CLI_CONFIG_FILE" ] && export OCI_CLI_CONFIG_FILE
+
+dpost() {
+  [ -z "$HOOK" ] && return 0
+  local P
+  P=$(python3 -c 'import json,sys;print(json.dumps({"content":sys.argv[1]}))' "$1")
+  if [ -z "$MSG_ID" ]; then
+    MSG_ID=$(printf '%s' "$P" | curl -s -X POST -H "Content-Type: application/json" -d @- "$HOOK?wait=true" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("id",""))
+except Exception: print("")')
+  else
+    printf '%s' "$P" | curl -s -o /dev/null -X PATCH -H "Content-Type: application/json" -d @- "$HOOK/messages/$MSG_ID"
+  fi
+}
+
+do_create() (
+OC="$1"; MEM="$2"; BOOT="$3"; NAME="$4"
+MSG_ID=""; T0=$(date +%s); N=0; WAIT=60; MAXW=300; UNK=0
+for v in CID AD SUBNET_ID SSH_KEY_FILE; do
+  [ -z "${!v}" ] && { echo "$v 값이 비어 있어요 (~/oracle/.env 확인)"; exit 1; }
+done
+IMG=$(oci compute image list --compartment-id "$CID" --operating-system "Canonical Ubuntu" --operating-system-version "22.04" --shape "VM.Standard.A1.Flex" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output 2>/dev/null)
+{ [ -z "$IMG" ] || [ "$IMG" = "null" ]; } && { echo "Ubuntu 이미지를 못 찾았어요"; exit 1; }
+echo "이미지: $IMG"
+dpost "🔄 ${NAME} 생성 시작 (${OC} OCPU / ${MEM}GB / 부트 ${BOOT}GB)"
+while true; do
+  N=$((N+1)); H=$((10#$(date +%H)))
+  if [ "$H" -ge 2 ] && [ "$H" -lt 6 ]; then BASE=25; else BASE=60; fi
+  [ "$WAIT" -lt "$BASE" ] && WAIT=$BASE
+  echo "[$(date '+%F %T')] 시도 $N"
+  RES=$(oci compute instance launch --availability-domain "$AD" --compartment-id "$CID" --shape VM.Standard.A1.Flex --shape-config "{\"ocpus\":$OC,\"memoryInGBs\":$MEM}" --display-name "$NAME" --image-id "$IMG" --subnet-id "$SUBNET_ID" --assign-public-ip true --boot-volume-size-in-gbs "$BOOT" --ssh-authorized-keys-file "$SSH_KEY_FILE" 2>&1)
+  if echo "$RES" | grep -q '"lifecycle-state":'; then
+    IID=$(echo "$RES" | grep -o 'ocid1\.instance[^"]*' | head -1)
+    break
+  elif echo "$RES" | grep -Eqi '"status": *429|TooManyRequests'; then
+    WAIT=$((WAIT+30)); [ "$WAIT" -gt "$MAXW" ] && WAIT=$MAXW; UNK=0
+    KR="요청이 너무 많아요(429), 간격을 늘려요"
+  elif echo "$RES" | grep -qi "Out of host capacity"; then
+    WAIT=$((WAIT-10)); [ "$WAIT" -lt "$BASE" ] && WAIT=$BASE; UNK=0
+    KR="서버 자리가 없어요(Out of host capacity), 계속 재시도해요"
+  elif echo "$RES" | grep -qi "LimitExceeded"; then
+    echo "한도 초과로 중단: $RES"; dpost "⛔ ${NAME} 생성 중단: 무료 한도 초과(LimitExceeded)"; exit 1
+  else
+    UNK=$((UNK+1)); KR="알 수 없는 오류 ${UNK}/5: $(echo "$RES" | grep '"message":' | head -1 | cut -c1-120)"
+    if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dpost "⛔ ${NAME} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
+  fi
+  S=$(( $(date +%s)-T0 ))
+  echo "  → $KR (다음 시도 약 ${WAIT}초 뒤)"
+  dpost "⏳ ${NAME} 생성 대기 중 | 시도 ${N}회 | 경과 $((S/3600))시간 $((S%3600/60))분 | 마지막 결과: ${KR}"
+  sleep $((WAIT + RANDOM % 15))
+done
+echo "생성 요청 성공! 실행 상태를 기다려요..."
+ST=""
+for i in $(seq 1 60); do
+  ST=$(oci compute instance get --instance-id "$IID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
+  [ "$ST" = "RUNNING" ] && break; sleep 10
+done
+IP=""
+for i in $(seq 1 30); do
+  IP=$(oci compute instance list-vnics --instance-id "$IID" --query 'data[0]."public-ip"' --raw-output 2>/dev/null)
+  { [ -n "$IP" ] && [ "$IP" != "null" ]; } && break; IP=""; sleep 10
+done
+echo "공인 IP: $IP"
+dpost "✅ ${NAME} 생성 완료 | 상태 ${ST} | 공인 IP ${IP} | ssh -i ${SSH_KEY_FILE%.pub} ubuntu@${IP}"
+exit 0
+)
+
+do_resize() (
+OC="${1:-4}"; MEM="${2:-24}"; NAME="${ORACLE_NAME:-free-a1}"
+MSG_ID=""; T0=$(date +%s); N=0; WAIT=15; UNK=0
+IID=$(find_instance "$NAME")
+[ -z "$IID" ] && { echo "인스턴스를 못 찾았어요: $NAME"; exit 1; }
+dpost "🔄 ${NAME} 사양 변경 시작 → ${OC} OCPU / ${MEM}GB (재부팅돼요)"
+while true; do
+  N=$((N+1)); echo "[$(date '+%F %T')] 사양 변경 시도 $N"
+  RES=$(oci compute instance update --instance-id "$IID" --shape-config "{\"ocpus\":$OC,\"memoryInGBs\":$MEM}" --force 2>&1)
+  if echo "$RES" | grep -q '"lifecycle-state":'; then break
+  elif echo "$RES" | grep -Eqi '"status": *429|TooManyRequests'; then
+    WAIT=$((WAIT*2)); [ "$WAIT" -gt 120 ] && WAIT=120; UNK=0; KR="요청이 너무 많아요(429)"
+  elif echo "$RES" | grep -qi "Out of host capacity"; then
+    WAIT=15; UNK=0; KR="서버 자리가 없어요(Out of host capacity)"
+  elif echo "$RES" | grep -Eqi "being modified|Conflict"; then
+    WAIT=20; UNK=0; KR="다른 변경이 진행 중이에요"
+  elif echo "$RES" | grep -qi "LimitExceeded"; then
+    echo "한도 초과: $RES"; dpost "⛔ ${NAME} 사양 변경 중단: 한도 초과(LimitExceeded)"; exit 1
+  else
+    UNK=$((UNK+1)); KR="알 수 없는 오류 ${UNK}/5: $(echo "$RES" | grep '"message":' | head -1 | cut -c1-120)"
+    if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dpost "⛔ ${NAME} 사양 변경 중단: 알 수 없는 오류 5번 연속"; exit 1; fi
+  fi
+  S=$(( $(date +%s)-T0 ))
+  echo "  → $KR (약 ${WAIT}초 뒤 재시도)"
+  dpost "⏳ ${NAME} 사양 변경 대기 | 시도 ${N}회 | 경과 $((S/60))분 | 마지막 결과: ${KR}"
+  sleep $((WAIT + RANDOM % 10))
+done
+echo "변경 요청 성공! 적용을 기다려요..."
+ST=""; CO=""
+for i in $(seq 1 60); do
+  ST=$(oci compute instance get --instance-id "$IID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
+  CO=$(oci compute instance get --instance-id "$IID" --query 'data."shape-config".ocpus' --raw-output 2>/dev/null)
+  CO=$(printf '%.0f' "${CO:-0}")
+  [ "$ST" = "STOPPED" ] && oci compute instance action --action START --instance-id "$IID" > /dev/null 2>&1
+  { [ "$ST" = "RUNNING" ] && [ "$CO" = "$OC" ]; } && break; sleep 15
+done
+dpost "✅ ${NAME} 사양 변경 완료 | ${CO} OCPU / ${MEM}GB | 상태 ${ST}"
+exit 0
+)
+
+
+FREE_BOOT=200
+
+notify() {
+  [ -z "$HOOK" ] && return
+  python3 -c 'import json,sys;print(json.dumps({"content":sys.argv[1]}))' "$1" | curl -s -o /dev/null -X POST -H "Content-Type: application/json" -d @- "$HOOK"
+}
+
+find_instance() {
+  local X
+  X=$(oci compute instance list --compartment-id "$CID" --display-name "$1" --query 'data[?"lifecycle-state"!=`TERMINATED` && "lifecycle-state"!=`TERMINATING`].id | [0]' --raw-output 2>/dev/null)
+  [ "$X" = "null" ] && X=""
+  echo "$X"
+}
+
+boot_info() {
+  local IAD BV SZ
+  IAD=$(oci compute instance get --instance-id "$1" --query 'data."availability-domain"' --raw-output)
+  BV=$(oci compute boot-volume-attachment list --availability-domain "$IAD" --compartment-id "$CID" --instance-id "$1" --query 'data[0]."boot-volume-id"' --raw-output)
+  SZ=$(oci bv boot-volume get --boot-volume-id "$BV" --query 'data."size-in-gbs"' --raw-output)
+  echo "$BV $(printf '%.0f' "${SZ:-0}")"
+}
+
+grow_boot() {
+  local INFO BV CUR
+  INFO=$(boot_info "$1"); BV="${INFO% *}"; CUR="${INFO#* }"
+  if [ "$CUR" -ge "$2" ]; then echo "부트 볼륨은 이미 ${CUR}GB예요"; return 0; fi
+  echo "부트 볼륨 확장 중... ${CUR}GB -> ${2}GB"
+  if oci bv boot-volume update --boot-volume-id "$BV" --size-in-gbs "$2" --wait-for-state AVAILABLE > /dev/null; then
+    notify "💾 부트 볼륨 확장 완료: ${CUR}GB -> ${2}GB. 인스턴스 안에서 파일시스템 확장이 필요해요."
+    echo "OCI 쪽 확장 완료. 인스턴스 안에서 아래를 실행해야 실제로 늘어나요:"
+    echo "  sudo apt install -y cloud-guest-utils"
+    echo '  ROOT=$(findmnt -n -o SOURCE /); DISK=$(lsblk -no PKNAME "$ROOT"); PART=$(echo "$ROOT" | grep -o "[0-9]*$")'
+    echo '  echo 1 | sudo tee /sys/class/block/$DISK/device/rescan'
+    echo '  sudo growpart /dev/$DISK $PART && sudo resize2fs "$ROOT" && df -h /'
+  else
+    echo "부트 볼륨 확장 실패"; return 1
+  fi
+}
+
+grow_max() {
+  local IID ST COC CMEM
+  for i in $(seq 1 60); do
+    IID=$(find_instance "$1")
+    ST=""
+    [ -n "$IID" ] && ST=$(oci compute instance get --instance-id "$IID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
+    [ "$ST" = "RUNNING" ] && break
+    sleep 15
+  done
+  [ "$ST" = "RUNNING" ] || { echo "인스턴스가 RUNNING이 아니라 키우지 못했어요"; notify "⚠️ $1 인스턴스가 RUNNING이 아니라 키우지 못했어요"; return 1; }
+  grow_boot "$IID" "$FREE_BOOT" || return 1
+  COC=$(oci compute instance get --instance-id "$IID" --query 'data."shape-config".ocpus' --raw-output)
+  CMEM=$(oci compute instance get --instance-id "$IID" --query 'data."shape-config"."memory-in-gbs"' --raw-output)
+  COC=$(printf '%.0f' "${COC:-0}"); CMEM=$(printf '%.0f' "${CMEM:-0}")
+  if [ "$COC" -lt "$FREE_OC" ] || [ "$CMEM" -lt "$FREE_MEM" ]; then
+    echo y | ORACLE_NAME="$1" do_resize "$FREE_OC" "$FREE_MEM"
+  else
+    echo "OCPU/RAM은 이미 최대치예요"
+  fi
+}
+
+case "$1" in
+  __create)
+    shift
+    do_create "$1" "$2" "$3" "$4"; RC=$?
+    if [ -n "$(find_instance "$4")" ]; then
+      if [ "$5" = "y" ]; then grow_max "$4"; else echo "나중에 ~/oracle.sh 를 다시 실행하면 최대치로 키울 수 있어요"; fi
+    fi
+    exit $RC ;;
+  __resize) shift; do_resize "$@"; exit $? ;;
+  __grow) shift; grow_max "$1"; exit $? ;;
+esac
+
+[ -f "$ENV_FILE" ] || { echo "설정 파일이 없어요: $ENV_FILE"; exit 1; }
+[ -z "$CID" ] && { echo "CID 값이 비어 있어요 ($ENV_FILE)"; exit 1; }
+
+OCPUS="${1:-}"; MEM_GB="${2:-}"; BOOT_GB="${3:-}"; NAME="${4:-}"; GROW="${5:-}"
+[ -z "$NAME" ] && read -r -p "인스턴스 이름 [free-a1]: " NAME
+NAME="${NAME:-free-a1}"
+
+EXIST=$(find_instance "$NAME")
+if [ -n "$EXIST" ]; then
+  ST=$(oci compute instance get --instance-id "$EXIST" --query 'data."lifecycle-state"' --raw-output)
+  COC=$(oci compute instance get --instance-id "$EXIST" --query 'data."shape-config".ocpus' --raw-output)
+  CMEM=$(oci compute instance get --instance-id "$EXIST" --query 'data."shape-config"."memory-in-gbs"' --raw-output)
+  INFO=$(boot_info "$EXIST"); CURBVI="${INFO#* }"
+  COCI=$(printf '%.0f' "${COC:-0}"); CMEMI=$(printf '%.0f' "${CMEM:-0}")
+  echo "기존 인스턴스를 찾았어요: $NAME (새로 만들지 않고 이 인스턴스를 키워요)"
+  echo "현재: 상태 $ST / ${COCI} OCPU / ${CMEMI}GB RAM / 부트 볼륨 ${CURBVI}GB"
+  [ "$ST" != "RUNNING" ] && { echo "RUNNING 상태일 때만 변경할 수 있어요 (현재 $ST)"; exit 1; }
+  if [ "$COCI" -ge "$FREE_OC" ] && [ "$CMEMI" -ge "$FREE_MEM" ] && [ "$CURBVI" -ge "$FREE_BOOT" ]; then
+    echo "이미 무료 한도 최대치예요."; exit 0
+  fi
+  echo "변경 예정: ${FREE_OC} OCPU / ${FREE_MEM}GB RAM / 부트 볼륨 ${FREE_BOOT}GB (재부팅돼요)"
+  if [ -t 0 ]; then read -r -p "최대치로 키울까요? [y/N]: " G; else G="$GROW"; fi
+  if [ "$G" = "y" ] || [ "$G" = "Y" ]; then
+    GLOG="$HOME/resize.log"
+    if [ -t 1 ]; then
+      nohup "$SELF" __grow "$NAME" >> "$GLOG" 2>&1 &
+      echo "백그라운드에서 키우기를 시작했어요 (PID $!)"
+      echo "로그 확인: tail -f $GLOG"
+    else
+      exec "$SELF" __grow "$NAME"
+    fi
+  else
+    echo "취소했어요. 다시 실행하면 같은 질문을 해요."
+  fi
+  exit 0
+fi
+
+echo "──────────── 생성 사양 안내 ────────────"
+echo "무료 한도 최대: ${FREE_OC} OCPU / ${FREE_MEM}GB RAM / 부트 볼륨 ${FREE_BOOT}GB"
+echo "최대치로 만들면 자리가 날 때까지 언제 생성될지 알 수 없어요."
+echo "빨리 만들려면 최소치를 추천드려요: 2 OCPU / 12GB RAM / 부트 볼륨 50GB 또는 100GB"
+echo "생성이 끝나면 최대치로 자동으로 키울 수도 있어요."
+echo "────────────────────────────────────────"
+[ -z "$OCPUS" ] && read -r -p "OCPU 개수 (최대 ${FREE_OC}, 추천 2, Enter=2): " OCPUS
+[ -z "$MEM_GB" ] && read -r -p "RAM GB (최대 ${FREE_MEM}, 추천 12, Enter=12): " MEM_GB
+[ -z "$BOOT_GB" ] && read -r -p "부트 볼륨 GB (50~${FREE_BOOT}, 추천 50 또는 100, Enter=100): " BOOT_GB
+OCPUS="${OCPUS:-2}"; MEM_GB="${MEM_GB:-12}"; BOOT_GB="${BOOT_GB:-100}"
+for v in OCPUS MEM_GB BOOT_GB; do [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v 는 숫자여야 해요: ${!v}"; exit 1; }; done
+{ [ "$OCPUS" -ge 1 ] && [ "$OCPUS" -le "$FREE_OC" ]; } || { echo "OCPU는 1~${FREE_OC} 사이여야 해요 (무료 한도)"; exit 1; }
+{ [ "$MEM_GB" -ge 1 ] && [ "$MEM_GB" -le "$FREE_MEM" ]; } || { echo "RAM은 1~${FREE_MEM}GB 사이여야 해요 (무료 한도)"; exit 1; }
+{ [ "$BOOT_GB" -ge 50 ] && [ "$BOOT_GB" -le "$FREE_BOOT" ]; } || { echo "부트 볼륨은 50~${FREE_BOOT}GB 사이여야 해요 (무료 한도)"; exit 1; }
+if [ -z "$GROW" ]; then
+  if [ "$OCPUS" -ge "$FREE_OC" ] && [ "$MEM_GB" -ge "$FREE_MEM" ] && [ "$BOOT_GB" -ge "$FREE_BOOT" ]; then
+    GROW="n"
+  else
+    read -r -p "생성이 끝나면 최대치(${FREE_OC} / ${FREE_MEM}GB / ${FREE_BOOT}GB)로 바로 키울까요? [y/N]: " GROW
+  fi
+fi
+[ "$GROW" = "Y" ] && GROW="y"
+[ "$GROW" != "y" ] && GROW="n"
+echo "생성 설정: ${NAME} / ${OCPUS} OCPU / ${MEM_GB}GB / 부트 ${BOOT_GB}GB / 생성 후 최대치로 키우기: ${GROW}"
+LOG="$HOME/oracle.log"
+if [ -t 1 ]; then
+  nohup "$SELF" __create "$OCPUS" "$MEM_GB" "$BOOT_GB" "$NAME" "$GROW" > "$LOG" 2>&1 &
+  echo "백그라운드에서 생성을 시작했어요 (PID $!)"
+  echo "로그 확인: tail -f $LOG"
+  echo "중단: pkill -f oracle.sh"
+else
+  exec "$SELF" __create "$OCPUS" "$MEM_GB" "$BOOT_GB" "$NAME" "$GROW"
+fi

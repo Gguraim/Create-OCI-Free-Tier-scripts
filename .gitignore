@@ -1,0 +1,11 @@
+# 비밀 정보/로그는 절대 올리지 않기
+.env
+oracle/
+*.pem
+*.ppk
+*.key
+config
+oracle.log
+oracle.log.err
+resize.log
+resize.log.err

@@ -1,0 +1,365 @@
+﻿# oracle.ps1 - Oracle Cloud 무료(Always Free) A1 서버 생성/확장 도우미 (Windows PowerShell 5.1+ / PowerShell 7)
+# 사용법: .\oracle.ps1          (처음이면 설정 마법사가 먼저 실행돼요)
+#         .\oracle.ps1 setup    (설정을 다시 하고 싶을 때)
+# 실행이 막히면: powershell -ExecutionPolicy Bypass -File .\oracle.ps1
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$OutputEncoding = [Text.Encoding]::UTF8
+$env:OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING = 'True'
+$Dir = Join-Path $HOME 'oracle'
+$EnvFile = Join-Path $Dir '.env'
+$FREE_OC = 4; $FREE_MEM = 24; $FREE_BOOT = 200
+$script:C = @{}
+$script:MsgId = ''
+$Utf8 = New-Object Text.UTF8Encoding $false
+
+function Lock-File($p) { & icacls $p /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null }
+function Save-Text($p, $t) { [IO.File]::WriteAllText($p, $t, $Utf8) }
+function ParseJson($s) {
+  $i = $s.IndexOfAny([char[]]@('{', '['))
+  if ($i -lt 0) { return $null }
+  try { return ($s.Substring($i) | ConvertFrom-Json) } catch { return $null }
+}
+function Invoke-Oci([string[]]$A) {
+  $o = (& oci @A 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  return @{ Out = $o; Code = $LASTEXITCODE }
+}
+function Json-Arg($obj) {
+  $p = [IO.Path]::GetTempFileName()
+  Save-Text $p (ConvertTo-Json -InputObject $obj -Compress -Depth 8)
+  return 'file://' + ($p -replace '\\', '/')
+}
+function Load-Env {
+  $script:C = @{}
+  if (-not (Test-Path $EnvFile)) { return }
+  foreach ($l in Get-Content $EnvFile -Encoding UTF8) {
+    if ($l -match '^\s*([A-Za-z_][A-Za-z0-9_]*)="(.*)"\s*$') { $script:C[$Matches[1]] = $Matches[2] }
+  }
+  if ($script:C['OCI_CLI_CONFIG_FILE']) { $env:OCI_CLI_CONFIG_FILE = $script:C['OCI_CLI_CONFIG_FILE'] }
+}
+function Dpost([string]$text) {
+  $hook = $script:C['HOOK']
+  if (-not $hook) { return }
+  try {
+    $body = [Text.Encoding]::UTF8.GetBytes((@{ content = $text } | ConvertTo-Json -Compress))
+    if (-not $script:MsgId) {
+      $r = Invoke-RestMethod -Method Post -Uri ($hook + '?wait=true') -ContentType 'application/json; charset=utf-8' -Body $body
+      $script:MsgId = [string]$r.id
+    } else {
+      Invoke-RestMethod -Method Patch -Uri ($hook + '/messages/' + $script:MsgId) -ContentType 'application/json; charset=utf-8' -Body $body | Out-Null
+    }
+  } catch { }
+}
+function Notify([string]$text) { $save = $script:MsgId; $script:MsgId = ''; Dpost $text; $script:MsgId = $save }
+
+function Run-Setup {
+  if (-not (Get-Command oci -ErrorAction SilentlyContinue)) {
+    Write-Host 'OCI CLI(oci 명령)가 설치되어 있지 않아요. PowerShell에서 아래를 실행해 설치하세요:'
+    Write-Host '  Set-ExecutionPolicy RemoteSigned -Scope CurrentUser'
+    Write-Host '  iex ((New-Object System.Net.WebClient).DownloadString("https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.ps1"))'
+    Write-Host '설치 후 PowerShell을 다시 열고 실행하세요.'; return $false
+  }
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  Write-Host '=== OCI 서버 만들기 ==='
+  Write-Host '처음 오라클 프리티어를 만드시나요?'
+  Write-Host ' 1) 네, 처음이에요'
+  Write-Host ' 2) 아니요, 이미 설정했어요'
+  $a = Read-Host '선택 [1]'; if (-not $a) { $a = '1' }
+  if ($a -eq '2') {
+    if (Test-Path $EnvFile) { Write-Host "설정이 이미 있어요: $EnvFile"; return $true }
+    Write-Host '기존 설정을 찾지 못했어요. 1번(처음)으로 진행해 주세요.'; return $false
+  }
+  if (Test-Path $EnvFile) {
+    $y = Read-Host '이미 설정이 있어요. 새로 만들까요? [y/N]'
+    if ($y -ne 'y' -and $y -ne 'Y') { return $true }
+  }
+  Write-Host ''; Write-Host '[1/3] API 키 만들기 (오라클 콘솔에서)'
+  Write-Host ' 1. cloud.oracle.com 로그인'
+  Write-Host ' 2. 오른쪽 위 사람 아이콘 → 내 프로필'
+  Write-Host " 3. 왼쪽 아래 'API 키' → 'API 키 추가'"
+  Write-Host " 4. 'API 키 쌍 생성' → '개인 키 다운로드' (파일은 보관만 하세요)"
+  Write-Host " 5. '추가'를 누르면 나오는 '구성 파일 미리보기' 전체를 복사"
+  Write-Host '※ 키와 구성 내용은 이 화면에만 붙여 넣으세요. 채팅이나 GitHub에는 올리지 마세요.'
+  Write-Host ''; Write-Host '[2/3] 구성 내용을 붙여 넣고, 빈 줄을 한 번 더 Enter 하세요'
+  $cfg = New-Object Collections.Generic.List[string]
+  while ($true) {
+    $l = Read-Host; if ($null -eq $l) { break }
+    $l = $l.Trim()
+    if (-not $l) { if ($cfg.Count -gt 0) { break } else { continue } }
+    $cfg.Add($l)
+  }
+  function Get-V($k) { foreach ($x in $cfg) { if ($x -match ('^' + $k + '\s*=\s*(.*)$')) { return $Matches[1].Trim() } }; return '' }
+  $usr = Get-V 'user'; $fp = Get-V 'fingerprint'; $ten = Get-V 'tenancy'; $reg = Get-V 'region'
+  if ($usr -notlike 'ocid1.user*') { Write-Host 'user 값을 못 찾았어요. 구성 미리보기를 전체 복사했는지 확인해 주세요.'; return $false }
+  if ($ten -notlike 'ocid1.tenancy*') { Write-Host 'tenancy 값을 못 찾았어요.'; return $false }
+  if (-not $fp -or -not $reg) { Write-Host 'fingerprint 또는 region 값을 못 찾았어요.'; return $false }
+  Write-Host " ✔ 확인: 리전 $reg"
+  Write-Host ''; Write-Host '[3/3] 개인 키(.pem 파일 내용)를 붙여 넣으세요 (END 줄에서 자동 종료)'
+  $key = New-Object Collections.Generic.List[string]
+  while ($true) {
+    $l = Read-Host; if ($null -eq $l) { break }
+    $l = $l.Trim(); if (-not $l) { continue }
+    $key.Add($l)
+    if ($l -match '^-----END .*PRIVATE KEY-----') { break }
+  }
+  if ($key.Count -eq 0 -or $key[0] -notmatch 'BEGIN') { Write-Host '개인 키 형식이 아니에요 (-----BEGIN ... 으로 시작해야 해요)'; return $false }
+  $pem = Join-Path $Dir 'oci.pem'; $conf = Join-Path $Dir 'config'
+  Save-Text $pem (($key -join "`n") + "`n"); Lock-File $pem
+  $keyPath = $pem -replace '\\', '/'
+  Save-Text $conf ("[DEFAULT]`nuser=$usr`nfingerprint=$fp`ntenancy=$ten`nregion=$reg`nkey_file=$keyPath`n"); Lock-File $conf
+  $env:OCI_CLI_CONFIG_FILE = $conf
+  Write-Host ' ✔ 키 저장 완료. 인증 확인 중...'
+  $r = Invoke-Oci @('iam', 'availability-domain', 'list', '--compartment-id', $ten)
+  $j = ParseJson $r.Out
+  if ($r.Code -ne 0 -or -not $j) {
+    Write-Host '인증에 실패했어요. 구성/키가 같은 API 키의 것인지 확인해 주세요:'
+    Write-Host (($r.Out -split "`n" | Select-Object -Last 5) -join "`n"); return $false
+  }
+  $ads = @($j.data | ForEach-Object { $_.name })
+  $ad = $ads[0]
+  if ($ads.Count -gt 1) {
+    Write-Host '가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:'
+    for ($i = 0; $i -lt $ads.Count; $i++) { Write-Host (' ' + ($i + 1) + ') ' + $ads[$i]) }
+    $n = Read-Host '선택 [1]'
+    if ($n -match '^\d+$' -and [int]$n -ge 1 -and [int]$n -le $ads.Count) { $ad = $ads[[int]$n - 1] }
+  }
+  Write-Host " ✔ 가용 영역: $ad"
+  $sshDir = Join-Path $HOME '.ssh'; New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+  $priv = Join-Path $sshDir 'oracle_pz'
+  if (-not (Test-Path $priv)) { & ssh-keygen -q -t rsa -b 4096 -N '""' -f $priv -C oracle }
+  if (-not (Test-Path ($priv + '.pub'))) { Write-Host 'SSH 키 생성에 실패했어요. Windows의 "선택적 기능"에서 OpenSSH 클라이언트를 설치해 주세요.'; return $false }
+  Write-Host " ✔ 서버 접속용 SSH 키: $priv"
+  Write-Host ''; Write-Host '서버가 들어갈 네트워크(서브넷)를 찾는 중...'
+  $sub = ''
+  $r = Invoke-Oci @('network', 'subnet', 'list', '--compartment-id', $ten, '--all'); $j = ParseJson $r.Out
+  if ($j -and $j.data) {
+    $m = @($j.data | Where-Object { $_.'lifecycle-state' -eq 'AVAILABLE' -and $_.'prohibit-public-ip-on-vnic' -eq $false })
+    if ($m.Count -gt 0) { $sub = $m[0].id }
+  }
+  if ($sub) { Write-Host ' ✔ 기존 공용 서브넷을 사용해요' }
+  else {
+    Write-Host '네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)'
+    $pr = Read-Host '서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기)'
+    $r = Invoke-Oci @('network', 'vcn', 'create', '--compartment-id', $ten, '--cidr-block', '10.0.0.0/16', '--display-name', 'oracle-vcn', '--wait-for-state', 'AVAILABLE')
+    $vcn = (ParseJson $r.Out).data; if (-not $vcn) { Write-Host $r.Out; return $false }
+    $r = Invoke-Oci @('network', 'internet-gateway', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--is-enabled', 'true', '--display-name', 'oracle-igw', '--wait-for-state', 'AVAILABLE')
+    $igw = (ParseJson $r.Out).data; if (-not $igw) { Write-Host $r.Out; return $false }
+    $route = Json-Arg (@(, @{ destination = '0.0.0.0/0'; destinationType = 'CIDR_BLOCK'; networkEntityId = $igw.id }))
+    $r = Invoke-Oci @('network', 'route-table', 'update', '--rt-id', $vcn.'default-route-table-id', '--route-rules', $route, '--force', '--wait-for-state', 'AVAILABLE')
+    if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
+    $rules = @(@{ source = '0.0.0.0/0'; protocol = '6'; isStateless = $false; tcpOptions = @{ destinationPortRange = @{ min = 22; max = 22 } } })
+    if ($pr -match '^(\d+)(-(\d+))?$') {
+      $p1 = [int]$Matches[1]; $p2 = $p1; if ($Matches[3]) { $p2 = [int]$Matches[3] }
+      $rules += @{ source = '0.0.0.0/0'; protocol = '17'; isStateless = $false; udpOptions = @{ destinationPortRange = @{ min = $p1; max = $p2 } } }
+    }
+    $ing = Json-Arg $rules
+    $r = Invoke-Oci @('network', 'security-list', 'update', '--security-list-id', $vcn.'default-security-list-id', '--ingress-security-rules', $ing, '--force', '--wait-for-state', 'AVAILABLE')
+    if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
+    $r = Invoke-Oci @('network', 'subnet', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--cidr-block', '10.0.0.0/24', '--display-name', 'oracle-public', '--wait-for-state', 'AVAILABLE')
+    $s = (ParseJson $r.Out).data; if (-not $s) { Write-Host $r.Out; return $false }
+    $sub = $s.id
+    Write-Host ' ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)'
+  }
+  Write-Host ''; $hook = Read-Host 'Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기)'
+  $envText = "CID=`"$ten`"`nAD=`"$ad`"`nSUBNET_ID=`"$sub`"`nSSH_KEY_FILE=`"$($priv + '.pub')`"`nHOOK=`"$hook`"`nOCI_CLI_CONFIG_FILE=`"$conf`"`n"
+  Save-Text $EnvFile $envText; Lock-File $EnvFile
+  Write-Host ''; Write-Host "설정 완료! $Dir 폴더에 저장했어요:"
+  Write-Host ' ├ .env    (CID, 서브넷 등)'
+  Write-Host ' ├ config   (OCI 인증 정보)'
+  Write-Host ' └ oci.pem  (개인 키)'
+  Write-Host '이제 서버 사양을 고르세요.'
+  return $true
+}
+
+function Find-Instance([string]$name) {
+  $r = Invoke-Oci @('compute', 'instance', 'list', '--compartment-id', $script:C['CID'], '--display-name', $name, '--all')
+  if ($r.Code -ne 0) { return $null }
+  $j = ParseJson $r.Out; if (-not $j -or -not $j.data) { return $null }
+  $m = @($j.data | Where-Object { $_.'lifecycle-state' -ne 'TERMINATED' -and $_.'lifecycle-state' -ne 'TERMINATING' })
+  if ($m.Count -gt 0) { return $m[0].id }
+  return $null
+}
+function Get-Inst($id) { $r = Invoke-Oci @('compute', 'instance', 'get', '--instance-id', $id); $j = ParseJson $r.Out; if ($j) { return $j.data }; return $null }
+function Get-Boot($id) {
+  $i = Get-Inst $id; if (-not $i) { return $null }
+  $r = Invoke-Oci @('compute', 'boot-volume-attachment', 'list', '--availability-domain', $i.'availability-domain', '--compartment-id', $script:C['CID'], '--instance-id', $id)
+  $j = ParseJson $r.Out; if (-not $j -or -not $j.data) { return $null }
+  $b = Invoke-Oci @('bv', 'boot-volume', 'get', '--boot-volume-id', $j.data[0].'boot-volume-id'); $bj = ParseJson $b.Out
+  if (-not $bj) { return $null }
+  return @{ Id = $bj.data.id; Size = [int][math]::Round([double]$bj.data.'size-in-gbs') }
+}
+function Grow-Boot($id, [int]$target) {
+  $b = Get-Boot $id; if (-not $b) { Write-Host '부트 볼륨 정보를 못 읽었어요'; return $false }
+  if ($b.Size -ge $target) { Write-Host "부트 볼륨은 이미 $($b.Size)GB예요"; return $true }
+  Write-Host "부트 볼륨 확장 중... $($b.Size)GB -> ${target}GB"
+  $r = Invoke-Oci @('bv', 'boot-volume', 'update', '--boot-volume-id', $b.Id, '--size-in-gbs', "$target", '--wait-for-state', 'AVAILABLE')
+  if ($r.Code -ne 0) { Write-Host '부트 볼륨 확장 실패'; Write-Host $r.Out; return $false }
+  Notify "💾 부트 볼륨 확장 완료: $($b.Size)GB -> ${target}GB. 서버 안에서 파일시스템 확장이 필요해요."
+  Write-Host 'OCI 쪽 확장 완료. 서버(Ubuntu) 안에서 아래를 실행해야 실제로 늘어나요:'
+  Write-Host '  sudo apt install -y cloud-guest-utils'
+  Write-Host '  ROOT=$(findmnt -n -o SOURCE /); DISK=$(lsblk -no PKNAME "$ROOT"); PART=$(echo "$ROOT" | grep -o "[0-9]*$")'
+  Write-Host '  echo 1 | sudo tee /sys/class/block/$DISK/device/rescan'
+  Write-Host '  sudo growpart /dev/$DISK $PART && sudo resize2fs "$ROOT" && df -h /'
+  return $true
+}
+
+function Do-Resize([int]$oc, [int]$mem, [string]$name) {
+  $script:MsgId = ''; $t0 = Get-Date; $n = 0; $wait = 15; $unk = 0
+  $iid = Find-Instance $name
+  if (-not $iid) { Write-Host "인스턴스를 못 찾았어요: $name"; return $false }
+  Dpost "🔄 ${name} 사양 변경 시작 → ${oc} OCPU / ${mem}GB (재부팅돼요)"
+  while ($true) {
+    $n++; Write-Host ("[{0}] 사양 변경 시도 {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $n)
+    $sc = Json-Arg @{ ocpus = $oc; memoryInGBs = $mem }
+    $r = Invoke-Oci @('compute', 'instance', 'update', '--instance-id', $iid, '--shape-config', $sc, '--force')
+    $o = $r.Out
+    if ($o -match '"lifecycle-state":') { break }
+    elseif ($o -match '"status":\s*429|TooManyRequests') { $wait = [Math]::Min($wait * 2, 120); $unk = 0; $kr = '요청이 너무 많아요(429)' }
+    elseif ($o -match 'Out of host capacity') { $wait = 15; $unk = 0; $kr = '서버 자리가 없어요(Out of host capacity)' }
+    elseif ($o -match 'being modified|Conflict') { $wait = 20; $unk = 0; $kr = '다른 변경이 진행 중이에요' }
+    elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과: $o"; Dpost "⛔ ${name} 사양 변경 중단: 한도 초과(LimitExceeded)"; return $false }
+    else {
+      $unk++; $msg = ([regex]::Match($o, '"message":[^\n]*')).Value; if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) }
+      $kr = "알 수 없는 오류 $unk/5: $msg"
+      if ($unk -ge 5) { Write-Host $o; Dpost "⛔ ${name} 사양 변경 중단: 알 수 없는 오류 5번 연속"; return $false }
+    }
+    $s = [int]((Get-Date) - $t0).TotalMinutes
+    Write-Host "  → $kr (약 ${wait}초 뒤 재시도)"
+    Dpost "⏳ ${name} 사양 변경 대기 | 시도 ${n}회 | 경과 ${s}분 | 마지막 결과: ${kr}"
+    Start-Sleep -Seconds ($wait + (Get-Random -Maximum 10))
+  }
+  Write-Host '변경 요청 성공! 적용을 기다려요...'
+  $st = ''; $co = 0
+  for ($i = 0; $i -lt 60; $i++) {
+    $d = Get-Inst $iid
+    if ($d) { $st = $d.'lifecycle-state'; $co = [int][math]::Round([double]$d.'shape-config'.ocpus) }
+    if ($st -eq 'STOPPED') { Invoke-Oci @('compute', 'instance', 'action', '--action', 'START', '--instance-id', $iid) | Out-Null }
+    if ($st -eq 'RUNNING' -and $co -eq $oc) { break }
+    Start-Sleep -Seconds 15
+  }
+  Dpost "✅ ${name} 사양 변경 완료 | ${co} OCPU / ${mem}GB | 상태 ${st}"
+  return $true
+}
+
+function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
+  $script:MsgId = ''; $t0 = Get-Date; $n = 0; $wait = 60; $unk = 0
+  foreach ($k in 'CID', 'AD', 'SUBNET_ID', 'SSH_KEY_FILE') { if (-not $script:C[$k]) { Write-Host "$k 값이 비어 있어요 ($EnvFile 확인)"; return $false } }
+  $r = Invoke-Oci @('compute', 'image', 'list', '--compartment-id', $script:C['CID'], '--operating-system', 'Canonical Ubuntu', '--operating-system-version', '22.04', '--shape', 'VM.Standard.A1.Flex', '--sort-by', 'TIMECREATED', '--sort-order', 'DESC', '--limit', '1')
+  $j = ParseJson $r.Out
+  if (-not $j -or -not $j.data) { Write-Host 'Ubuntu 이미지를 못 찾았어요'; return $false }
+  $img = $j.data[0].id; Write-Host "이미지: $img"
+  Dpost "🔄 ${name} 생성 시작 (${oc} OCPU / ${mem}GB / 부트 ${boot}GB)"
+  while ($true) {
+    $n++; $h = (Get-Date).Hour
+    $base = 60; if ($h -ge 2 -and $h -lt 6) { $base = 25 }
+    if ($wait -lt $base) { $wait = $base }
+    Write-Host ("[{0}] 시도 {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $n)
+    $sc = Json-Arg @{ ocpus = $oc; memoryInGBs = $mem }
+    $r = Invoke-Oci @('compute', 'instance', 'launch', '--availability-domain', $script:C['AD'], '--compartment-id', $script:C['CID'], '--shape', 'VM.Standard.A1.Flex', '--shape-config', $sc, '--display-name', $name, '--image-id', $img, '--subnet-id', $script:C['SUBNET_ID'], '--assign-public-ip', 'true', '--boot-volume-size-in-gbs', "$boot", '--ssh-authorized-keys-file', $script:C['SSH_KEY_FILE'])
+    $o = $r.Out
+    if ($o -match '"lifecycle-state":') { $iid = ([regex]::Match($o, 'ocid1\.instance[^"]*')).Value; break }
+    elseif ($o -match '"status":\s*429|TooManyRequests') { $wait = [Math]::Min($wait + 30, 300); $unk = 0; $kr = '요청이 너무 많아요(429), 간격을 늘려요' }
+    elseif ($o -match 'Out of host capacity') { $wait = [Math]::Max($wait - 10, $base); $unk = 0; $kr = '서버 자리가 없어요(Out of host capacity), 계속 재시도해요' }
+    elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과로 중단: $o"; Dpost "⛔ ${name} 생성 중단: 무료 한도 초과(LimitExceeded)"; return $false }
+    else {
+      $unk++; $msg = ([regex]::Match($o, '"message":[^\n]*')).Value; if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) }
+      $kr = "알 수 없는 오류 $unk/5: $msg"
+      if ($unk -ge 5) { Write-Host $o; Dpost "⛔ ${name} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; return $false }
+    }
+    $el = (Get-Date) - $t0
+    Write-Host "  → $kr (다음 시도 약 ${wait}초 뒤)"
+    Dpost ("⏳ {0} 생성 대기 중 | 시도 {1}회 | 경과 {2}시간 {3}분 | 마지막 결과: {4}" -f $name, $n, [int][math]::Floor($el.TotalHours), $el.Minutes, $kr)
+    Start-Sleep -Seconds ($wait + (Get-Random -Maximum 15))
+  }
+  Write-Host '생성 요청 성공! 실행 상태를 기다려요...'
+  $st = ''
+  for ($i = 0; $i -lt 60; $i++) { $d = Get-Inst $iid; if ($d) { $st = $d.'lifecycle-state' }; if ($st -eq 'RUNNING') { break }; Start-Sleep -Seconds 10 }
+  $ip = ''
+  for ($i = 0; $i -lt 30; $i++) {
+    $v = Invoke-Oci @('compute', 'instance', 'list-vnics', '--instance-id', $iid); $vj = ParseJson $v.Out
+    if ($vj -and $vj.data -and $vj.data[0].'public-ip') { $ip = $vj.data[0].'public-ip'; break }
+    Start-Sleep -Seconds 10
+  }
+  Write-Host "공인 IP: $ip"
+  $priv = $script:C['SSH_KEY_FILE'] -replace '\.pub$', ''
+  Dpost "✅ ${name} 생성 완료 | 상태 ${st} | 공인 IP ${ip} | ssh -i ${priv} ubuntu@${ip}"
+  return $true
+}
+
+function Grow-Max([string]$name) {
+  $iid = $null; $st = ''
+  for ($i = 0; $i -lt 60; $i++) {
+    $iid = Find-Instance $name
+    if ($iid) { $d = Get-Inst $iid; if ($d) { $st = $d.'lifecycle-state' } }
+    if ($st -eq 'RUNNING') { break }
+    Start-Sleep -Seconds 15
+  }
+  if ($st -ne 'RUNNING') { Write-Host '인스턴스가 RUNNING이 아니라 키우지 못했어요'; Notify "⚠️ $name 인스턴스가 RUNNING이 아니라 키우지 못했어요"; return $false }
+  if (-not (Grow-Boot $iid $FREE_BOOT)) { return $false }
+  $d = Get-Inst $iid
+  $coc = [int][math]::Round([double]$d.'shape-config'.ocpus); $cmem = [int][math]::Round([double]$d.'shape-config'.'memory-in-gbs')
+  if ($coc -lt $FREE_OC -or $cmem -lt $FREE_MEM) { return (Do-Resize $FREE_OC $FREE_MEM $name) }
+  Write-Host 'OCPU/RAM은 이미 최대치예요'; return $true
+}
+
+function Start-Background([string[]]$a, [string]$log) {
+  $exe = (Get-Process -Id $PID).Path
+  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"')) + $a
+  $p = Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError ($log + '.err')
+  Write-Host "백그라운드에서 시작했어요 (PID $($p.Id))"
+  Write-Host "로그 확인: Get-Content `"$log`" -Wait -Tail 20"
+  Write-Host "중단: Stop-Process -Id $($p.Id)"
+  Write-Host '※ PC가 절전/종료되면 멈춰요. 완료될 때까지 켜 두세요.'
+}
+
+# ───────── 진입점 ─────────
+$cmd = ''; if ($args.Count -gt 0) { $cmd = [string]$args[0] }
+if ($cmd -eq 'setup') { if (-not (Run-Setup)) { exit 1 }; exit 0 }
+if (-not (Test-Path $EnvFile)) { if (-not (Run-Setup)) { exit 1 } }
+Load-Env
+if (-not $script:C['CID']) { Write-Host "CID 값이 비어 있어요 ($EnvFile)"; exit 1 }
+
+switch ($cmd) {
+  '__create' { $ok = Do-Create ([int]$args[1]) ([int]$args[2]) ([int]$args[3]) ([string]$args[4])
+    if ($ok -and (Find-Instance ([string]$args[4]))) { if ($args[5] -eq 'y') { Grow-Max ([string]$args[4]) | Out-Null } else { Write-Host '나중에 oracle.ps1을 다시 실행하면 최대치로 키울 수 있어요' } }
+    if ($ok) { exit 0 } else { exit 1 } }
+  '__grow' { if (Grow-Max ([string]$args[1])) { exit 0 } else { exit 1 } }
+}
+
+$name = ''; if ($args.Count -ge 4) { $name = [string]$args[3] }
+if (-not $name) { $name = Read-Host '인스턴스 이름 [free-a1]' }
+if (-not $name) { $name = 'free-a1' }
+$exist = Find-Instance $name
+if ($exist) {
+  $d = Get-Inst $exist; $b = Get-Boot $exist
+  $coc = [int][math]::Round([double]$d.'shape-config'.ocpus); $cmem = [int][math]::Round([double]$d.'shape-config'.'memory-in-gbs')
+  Write-Host "기존 인스턴스를 찾았어요: $name (새로 만들지 않고 이 인스턴스를 키워요)"
+  Write-Host "현재: 상태 $($d.'lifecycle-state') / ${coc} OCPU / ${cmem}GB RAM / 부트 볼륨 $($b.Size)GB"
+  if ($d.'lifecycle-state' -ne 'RUNNING') { Write-Host "RUNNING 상태일 때만 변경할 수 있어요 (현재 $($d.'lifecycle-state'))"; exit 1 }
+  if ($coc -ge $FREE_OC -and $cmem -ge $FREE_MEM -and $b.Size -ge $FREE_BOOT) { Write-Host '이미 무료 한도 최대치예요.'; exit 0 }
+  Write-Host "변경 예정: $FREE_OC OCPU / ${FREE_MEM}GB RAM / 부트 볼륨 ${FREE_BOOT}GB (재부팅돼요)"
+  $g = Read-Host '최대치로 키울까요? [y/N]'
+  if ($g -eq 'y' -or $g -eq 'Y') { Start-Background @('__grow', $name) (Join-Path $HOME 'resize.log') } else { Write-Host '취소했어요. 다시 실행하면 같은 질문을 해요.' }
+  exit 0
+}
+
+Write-Host '──────────── 생성 사양 안내 ────────────'
+Write-Host "무료 한도 최대: $FREE_OC OCPU / ${FREE_MEM}GB RAM / 부트 볼륨 ${FREE_BOOT}GB"
+Write-Host '최대치로 만들면 자리가 날 때까지 언제 생성될지 알 수 없어요.'
+Write-Host '빨리 만들려면 최소치를 추천드려요: 2 OCPU / 12GB RAM / 부트 볼륨 50GB 또는 100GB'
+Write-Host '생성이 끝나면 최대치로 자동으로 키울 수도 있어요.'
+Write-Host '────────────────────────────────────────'
+$o1 = Read-Host "OCPU 개수 (최대 $FREE_OC, 추천 2, Enter=2)"; if (-not $o1) { $o1 = '2' }
+$m1 = Read-Host "RAM GB (최대 $FREE_MEM, 추천 12, Enter=12)"; if (-not $m1) { $m1 = '12' }
+$b1 = Read-Host "부트 볼륨 GB (50~$FREE_BOOT, 추천 50 또는 100, Enter=100)"; if (-not $b1) { $b1 = '100' }
+foreach ($v in $o1, $m1, $b1) { if ($v -notmatch '^\d+$') { Write-Host "숫자여야 해요: $v"; exit 1 } }
+$oc = [int]$o1; $mem = [int]$m1; $boot = [int]$b1
+if ($oc -lt 1 -or $oc -gt $FREE_OC) { Write-Host "OCPU는 1~$FREE_OC 사이여야 해요 (무료 한도)"; exit 1 }
+if ($mem -lt 1 -or $mem -gt $FREE_MEM) { Write-Host "RAM은 1~${FREE_MEM}GB 사이여야 해요 (무료 한도)"; exit 1 }
+if ($boot -lt 50 -or $boot -gt $FREE_BOOT) { Write-Host "부트 볼륨은 50~${FREE_BOOT}GB 사이여야 해요 (무료 한도)"; exit 1 }
+$grow = 'n'
+if (-not ($oc -ge $FREE_OC -and $mem -ge $FREE_MEM -and $boot -ge $FREE_BOOT)) {
+  $gq = Read-Host "생성이 끝나면 최대치($FREE_OC / ${FREE_MEM}GB / ${FREE_BOOT}GB)로 바로 키울까요? [y/N]"
+  if ($gq -eq 'y' -or $gq -eq 'Y') { $grow = 'y' }
+}
+Write-Host "생성 설정: $name / $oc OCPU / ${mem}GB / 부트 ${boot}GB / 생성 후 최대치로 키우기: $grow"
+Start-Background @('__create', "$oc", "$mem", "$boot", $name, $grow) (Join-Path $HOME 'oracle.log')
