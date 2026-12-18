@@ -2,6 +2,7 @@
 # oracle.sh - Oracle Cloud 무료(Always Free) A1 서버 생성/확장 도우미 (Linux / macOS)
 # 사용법: ./oracle.sh        (처음이면 설정 마법사가 먼저 실행돼요)
 #         ./oracle.sh setup  (설정을 다시 하고 싶을 때)
+#         ./oracle.sh notify (알림 Discord/텔레그램/Slack 만 설정할 때)
 BASE="$(cd "$(dirname "$0")" && pwd)"
 SELF="$BASE/$(basename "$0")"
 export PATH="$HOME/bin:$HOME/oci-env/bin:$HOME/lib/oracle-cli/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -69,7 +70,126 @@ print("SKIPPED\t%d" % (len(live) - len(a1)))
 
 # .env 의 $1 값을 $2 로 바꾸거나 없으면 추가해요
 set_env_var() {
+  [ -d "$D" ] || { mkdir -p "$D"; chmod 700 "$D"; }
   ( umask 177; grep -v "^$1=" "$ENV_FILE" > "$D/.env.tmp"; printf '%s="%s"\n' "$1" "$2" >> "$D/.env.tmp" ) && mv "$D/.env.tmp" "$ENV_FILE"
+}
+
+# ───────── 알림 (Discord / 텔레그램 / Slack) ─────────
+# .env 값: HOOK(Discord 웹훅) / TG_TOKEN, TG_CHAT(텔레그램 봇) / SLACK_WEBHOOK 또는 SLACK_TOKEN, SLACK_CHANNEL
+NOTIFY_KEYS="HOOK TG_TOKEN TG_CHAT SLACK_WEBHOOK SLACK_TOKEN SLACK_CHANNEL"
+# 인자를 "키 값 키 값 ..." 로 받아 JSON 을 만들어요 (텔레그램 chat_id/message_id 숫자는 숫자로)
+jbody() { python3 -c '
+import json, re, sys
+a = sys.argv[1:]; d = {}
+for k, v in zip(a[::2], a[1::2]):
+    d[k] = int(v) if k in ("chat_id", "message_id") and re.fullmatch(r"-?\d+", v) else v
+print(json.dumps(d))' "$@"; }
+# 표준 입력의 JSON 에서 a.b 경로의 값을 꺼내요 (없으면 빈 줄)
+pyj() { python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except Exception: d = None
+for k in sys.argv[1].split("."):
+    d = d.get(k) if isinstance(d, dict) else None
+print("" if d is None else d)' "$1"; }
+# HTTP 요청: creq 방식 주소 [헤더]  (본문은 표준 입력의 JSON)
+# 토큰·웹훅 주소가 프로세스 목록(ps)에 보이지 않도록 curl 설정(-K)으로 넘기고, 15초 넘게 걸리면 포기해요
+creq() {
+  local M="$1" U="$2" H="${3:-}"
+  if [ "$M" = GET ]; then
+    curl -s -m 15 -K <(printf 'url = "%s"\n' "$U"; [ -n "$H" ] && printf 'header = "%s"\n' "$H")
+  else
+    curl -s -m 15 -X "$M" -H 'Content-Type: application/json; charset=utf-8' -d @- -K <(printf 'url = "%s"\n' "$U"; [ -n "$H" ] && printf 'header = "%s"\n' "$H")
+  fi
+}
+# Slack 은 & < > 를 바꿔 써야 그대로 보여요
+slack_esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+notify_state() { if [ -n "$1" ]; then echo "설정됨"; else echo "없음"; fi; }
+# .env 에 안전하게 쓸 수 없는 문자(" $ ` \)가 있으면 거절해요
+safe_val() { case "$1" in *[\"\$\`\\]*) echo " ! 쓸 수 없는 문자(\" \$ \` \\)가 있어서 건너뛰어요"; return 1 ;; esac; }
+
+# 알림 설정 (setup 마지막 단계, 또는 ./oracle.sh notify). Enter=그대로 두기(처음이면 건너뛰기), -=지우기
+notify_setup() {
+  local v c
+  echo; echo "──── 알림 설정 (모두 선택이에요. Enter=그대로 두기/건너뛰기, -=지우기) ────"
+  echo "진행 상황을 Discord, 텔레그램, Slack 으로 받을 수 있어요. 여러 곳을 같이 써도 돼요."
+  read -r -p "1) Discord 웹훅 주소 (지금: $(notify_state "$HOOK")): " v
+  v="${v#OCI_API_KEY}"; v="${v//[[:space:]]/}"
+  case "$v" in
+    "") ;;
+    -) HOOK="" ;;
+    https://*) safe_val "$v" && HOOK="$v" ;;
+    *) echo " ! 웹훅 주소는 https:// 로 시작해야 해요. 건너뛰어요" ;;
+  esac
+  read -r -p "2) 텔레그램 봇 토큰 (BotFather 에서 받은 123456:ABC..., 지금: $(notify_state "$TG_TOKEN")): " v
+  v="${v//[[:space:]]/}"
+  case "$v" in
+    "") ;;
+    -) TG_TOKEN=""; TG_CHAT="" ;;
+    *)
+      if [[ "$v" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
+        echo "   텔레그램에서 그 봇에게 아무 메시지나 보낸 뒤 Enter 를 누르세요 (채팅 ID를 자동으로 찾아요)"; read -r _
+        c=$(creq GET "https://api.telegram.org/bot$v/getUpdates" | python3 -c '
+import json, sys
+try: r = json.load(sys.stdin).get("result") or []
+except Exception: r = []
+cid = ""
+for u in r:
+    for k in ("message", "channel_post", "my_chat_member", "edited_message"):
+        ch = (u.get(k) or {}).get("chat") or {}
+        if "id" in ch: cid = str(ch["id"])
+print(cid)')
+        if [ -n "$c" ]; then echo "   ✔ 채팅 ID: $c"
+        else read -r -p "   채팅 ID를 못 찾았어요. 직접 입력하세요 (숫자 또는 @채널이름, Enter=건너뛰기): " c; c="${c//[[:space:]]/}"; fi
+        if [[ "$c" =~ ^-?[0-9]+$ ]] || [[ "$c" =~ ^@[A-Za-z0-9_]+$ ]]; then TG_TOKEN="$v"; TG_CHAT="$c"
+        else echo " ! 채팅 ID가 없어서 텔레그램은 건너뛰어요"; fi
+      else
+        echo " ! 봇 토큰 형식이 아니에요 (숫자:문자 형태). 건너뛰어요"
+      fi ;;
+  esac
+  read -r -p "3) Slack Incoming Webhook 주소 또는 봇 토큰 xoxb-... (지금: $(notify_state "$SLACK_WEBHOOK$SLACK_TOKEN")): " v
+  v="${v//[[:space:]]/}"
+  case "$v" in
+    "") ;;
+    -) SLACK_WEBHOOK=""; SLACK_TOKEN=""; SLACK_CHANNEL="" ;;
+    https://hooks.slack.com/*)
+      if safe_val "$v"; then
+        SLACK_WEBHOOK="$v"; SLACK_TOKEN=""; SLACK_CHANNEL=""
+        echo "   (Incoming Webhook 은 메시지를 고칠 수 없어서 시작·완료·중단 소식만 새 메시지로 보내요."
+        echo "    한 메시지로 진행 상황을 계속 보려면 봇 토큰 xoxb-... 를 쓰세요)"
+      fi ;;
+    xoxb-*|xoxp-*)
+      read -r -p "   보낼 채널 ID 또는 이름 (예: C0123ABCD 또는 #alerts, 봇을 그 채널에 초대해 두세요): " c; c="${c//[[:space:]]/}"
+      if [ -n "$c" ] && safe_val "$v" && safe_val "$c"; then SLACK_TOKEN="$v"; SLACK_CHANNEL="$c"; SLACK_WEBHOOK=""
+      else echo " ! 채널이 없어서 Slack 은 건너뛰어요"; fi ;;
+    *) echo " ! https://hooks.slack.com/... 주소나 xoxb- 로 시작하는 봇 토큰이어야 해요. 건너뛰어요" ;;
+  esac
+  for k in $NOTIFY_KEYS; do set_env_var "$k" "${!k}"; done
+  notify_test
+}
+
+# 설정된 곳마다 테스트 메시지를 보내고 결과를 알려 줘요
+notify_test() {
+  local T="🔔 oracle.sh 알림 테스트예요. 서버 생성·확장 소식을 여기로 보내요." R
+  if [ -z "$HOOK$TG_TOKEN$SLACK_WEBHOOK$SLACK_TOKEN" ]; then
+    echo "알림 없이 진행해요. 나중에 ./oracle.sh notify 로 설정할 수 있어요."; return 0
+  fi
+  echo "테스트 메시지를 보내요..."
+  if [ -n "$HOOK" ]; then
+    R=$(jbody content "$T" | creq POST "$HOOK?wait=true")
+    if [ -n "$(printf '%s' "$R" | pyj id)" ]; then echo " ✔ Discord"; else echo " ✗ Discord 실패: $(printf '%s' "$R" | pyj message | cut -c1-150)"; fi
+  fi
+  if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+    R=$(jbody chat_id "$TG_CHAT" text "$T" | creq POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage")
+    if [ "$(printf '%s' "$R" | pyj ok)" = True ]; then echo " ✔ 텔레그램"; else echo " ✗ 텔레그램 실패: $(printf '%s' "$R" | pyj description | cut -c1-150)"; fi
+  fi
+  if [ -n "$SLACK_TOKEN" ] && [ -n "$SLACK_CHANNEL" ]; then
+    R=$(jbody channel "$SLACK_CHANNEL" text "$T" | creq POST https://slack.com/api/chat.postMessage "Authorization: Bearer $SLACK_TOKEN")
+    if [ "$(printf '%s' "$R" | pyj ok)" = True ]; then echo " ✔ Slack"; else echo " ✗ Slack 실패: $(printf '%s' "$R" | pyj error) (봇을 채널에 초대했는지, chat:write 권한이 있는지 확인하세요)"; fi
+  elif [ -n "$SLACK_WEBHOOK" ]; then
+    R=$(jbody text "$T" | creq POST "$SLACK_WEBHOOK")
+    if [ "$R" = ok ]; then echo " ✔ Slack"; else echo " ✗ Slack 실패: $(printf '%s' "$R" | cut -c1-150)"; fi
+  fi
 }
 
 run_setup() (
@@ -217,24 +337,22 @@ if [ "$MODE" = new ]; then
     echo " ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)"
   fi
 fi
-echo; read -r -p "Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기): " HOOK
-HOOK="${HOOK#OCI_API_KEY}"; HOOK="${HOOK//[[:space:]]/}"
-case "$HOOK" in
-  ""|https://*) ;;
-  *) echo " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $ENVF 의 HOOK 에 넣을 수 있어요)"; HOOK="" ;;
-esac
+# 다시 setup 하는 경우 기존 알림 설정을 기억해 둬요 (아래 알림 설정에서 Enter=그대로)
+OLDN=""; [ -f "$ENVF" ] && OLDN=$(grep -E "^($(echo $NOTIFY_KEYS | tr ' ' '|'))=" "$ENVF")
 ( umask 177; cat > "$ENVF" ) <<ENV
 CID="$TEN"
 AD="$AD"
 SUBNET_ID="$SUBNET"
 SSH_KEY_FILE="$HOME/.ssh/oracle_pz.pub"
-HOOK="$HOOK"
 OCI_CLI_CONFIG_FILE="$D/config"
 ENV
 chmod 600 "$ENVF"
 [ -n "$INAME" ] && printf 'INSTANCE_NAME="%s"\n' "$INAME" >> "$ENVF"
+HOOK=""; TG_TOKEN=""; TG_CHAT=""; SLACK_WEBHOOK=""; SLACK_TOKEN=""; SLACK_CHANNEL=""
+eval "$OLDN"
+notify_setup
 echo; echo "설정 완료! $BASE 에 저장했어요:"
-echo " ├ .env          (CID, 서브넷, 웹훅 등)"
+echo " ├ .env          (CID, 서브넷, 알림 등)"
 echo " └ .oracle/"
 echo "    ├ config     (OCI 인증 정보)"
 echo "    └ oci.pem    (개인 키, 권한 600)"
@@ -253,6 +371,11 @@ fi
 # 폴더를 옮겨도 동작하도록 config의 키 경로를 현재 폴더 기준으로 맞춰요
 if [ -f "$D/config" ] && [ -f "$D/oci.pem" ] && ! grep -qxF "key_file=$D/oci.pem" "$D/config"; then
   ( umask 177; awk -v k="key_file=$D/oci.pem" '/^key_file=/{print k; next} {print}' "$D/config" > "$D/config.tmp" ) && mv "$D/config.tmp" "$D/config"
+fi
+# ./oracle.sh notify : 알림(Discord/텔레그램/Slack)만 다시 설정해요
+if [ "$1" = "notify" ]; then
+  [ -f "$ENV_FILE" ] || { echo "설정 파일이 없어요. 먼저 ./oracle.sh 를 실행해서 설정을 마쳐 주세요."; exit 1; }
+  . "$ENV_FILE"; notify_setup; exit 0
 fi
 PICKED=""
 if [ "$1" = "setup" ] || { [ ! -f "$ENV_FILE" ] && [ -t 0 ]; }; then
@@ -294,18 +417,33 @@ if ! grep -q '^OCI_API_KEY' "$OKEY"; then
   fi
 fi
 
+# 알림 보내기: Discord / 텔레그램 / Slack 중 설정된 곳 모두
+#  - Discord·텔레그램·Slack(봇 토큰)은 메시지 한 개를 계속 고쳐요 (MSG_ID / TG_ID / SL_TS)
+#  - Slack Incoming Webhook 은 고칠 수 없어서, 재시도 중간 소식(DP_RETRY=1)은 건너뛰고 새 메시지로 보내요
 dpost() {
-  [ -z "$HOOK" ] && return 0
-  local P
-  P=$(python3 -c 'import json,sys;print(json.dumps({"content":sys.argv[1]}))' "$1")
-  if [ -z "$MSG_ID" ]; then
-    MSG_ID=$(printf '%s' "$P" | curl -s -X POST -H "Content-Type: application/json" -d @- "$HOOK?wait=true" | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("id",""))
-except Exception: print("")')
-  else
-    printf '%s' "$P" | curl -s -o /dev/null -X PATCH -H "Content-Type: application/json" -d @- "$HOOK/messages/$MSG_ID"
+  local R
+  if [ -n "$HOOK" ]; then
+    if [ -z "$MSG_ID" ]; then MSG_ID=$(jbody content "$1" | creq POST "$HOOK?wait=true" | pyj id)
+    else jbody content "$1" | creq PATCH "$HOOK/messages/$MSG_ID" > /dev/null; fi
   fi
+  if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT" ]; then
+    if [ -z "$TG_ID" ]; then TG_ID=$(jbody chat_id "$TG_CHAT" text "$1" | creq POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" | pyj result.message_id)
+    else jbody chat_id "$TG_CHAT" message_id "$TG_ID" text "$1" | creq POST "https://api.telegram.org/bot$TG_TOKEN/editMessageText" > /dev/null; fi
+  fi
+  if [ -n "$SLACK_TOKEN" ] && [ -n "$SLACK_CHANNEL" ]; then
+    if [ -z "$SL_TS" ]; then
+      R=$(jbody channel "$SLACK_CHANNEL" text "$(slack_esc "$1")" | creq POST https://slack.com/api/chat.postMessage "Authorization: Bearer $SLACK_TOKEN")
+      SL_TS=$(printf '%s' "$R" | pyj ts); SL_CH=$(printf '%s' "$R" | pyj channel)
+    else
+      jbody channel "$SL_CH" ts "$SL_TS" text "$(slack_esc "$1")" | creq POST https://slack.com/api/chat.update "Authorization: Bearer $SLACK_TOKEN" > /dev/null
+    fi
+  elif [ -n "$SLACK_WEBHOOK" ] && [ "${DP_RETRY:-0}" != 1 ]; then
+    jbody text "$(slack_esc "$1")" | creq POST "$SLACK_WEBHOOK" > /dev/null
+  fi
+  return 0
 }
+# 새 상태 메시지를 시작할 때 (생성/사양 변경마다 메시지 한 개)
+reset_msgs() { MSG_ID=""; TG_ID=""; SL_TS=""; SL_CH=""; }
 
 # Discord 상태 메시지 (메시지 한 개를 계속 고쳐요)
 #   서버: 이름 (사양) / 시도: N회 | 경과: 1h 12m / 마지막 결과: ... / 갱신: 12-16 15:58:55 KST
@@ -316,7 +454,7 @@ dstatus() {
   S=$(( $(date +%s) - T0 ))
   if [ "$S" -ge 3600 ]; then EL="$((S/3600))h $((S%3600/60))m"; else EL="$((S/60))m"; fi
   case "$1" in *$'\n'*) R=$'\n'"$1" ;; *) R=" $1" ;; esac
-  [ -n "${2:-}" ] && NX=" | 다음 시도: $(fmt_secs "$2") 뒤"
+  DP_RETRY=0; [ -n "${2:-}" ] && { NX=" | 다음 시도: $(fmt_secs "$2") 뒤"; DP_RETRY=1; }
   dpost "서버: ${DS_TITLE}
 시도: ${N}회 | 경과: ${EL}
 마지막 결과:${R}
@@ -336,7 +474,7 @@ conn_info() {
 do_create() (
 OC="$1"; MEM="$2"; BOOT="$3"; NAME="$4"
 DS_TITLE="${NAME} (${OC} OCPU / ${MEM}GB / 볼륨 ${BOOT}GB)"
-MSG_ID=""; T0=$(date +%s); N=0; WAIT=60; MAXW=300; UNK=0
+reset_msgs; T0=$(date +%s); N=0; WAIT=60; MAXW=300; UNK=0
 for v in CID AD SUBNET_ID SSH_KEY_FILE; do
   [ -z "${!v}" ] && { echo "$v 값이 비어 있어요 ($ENV_FILE 확인)"; exit 1; }
 done
@@ -397,7 +535,7 @@ exit 0
 
 do_resize() (
 OC="${1:-4}"; MEM="${2:-24}"; NAME="${ORACLE_NAME:-free-a1}"
-MSG_ID=""; T0=$(date +%s); N=0; WAIT=15; UNK=0
+reset_msgs; T0=$(date +%s); N=0; WAIT=15; UNK=0
 IID=$(find_instance "$NAME")
 [ -z "$IID" ] && { echo "인스턴스를 못 찾았어요: $NAME"; exit 1; }
 CO0=$(oci compute instance get --instance-id "$IID" --query 'data."shape-config".ocpus' --raw-output 2>/dev/null)
@@ -448,10 +586,7 @@ exit 0
 
 FREE_BOOT=200
 
-notify() {
-  [ -z "$HOOK" ] && return
-  python3 -c 'import json,sys;print(json.dumps({"content":sys.argv[1]}))' "$1" | curl -s -o /dev/null -X POST -H "Content-Type: application/json" -d @- "$HOOK"
-}
+notify() { ( reset_msgs; DP_RETRY=0; dpost "$1" ); }
 
 find_instance() {
   local X

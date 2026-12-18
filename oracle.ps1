@@ -1,6 +1,7 @@
 ﻿# oracle.ps1 - Oracle Cloud 무료(Always Free) A1 서버 생성/확장 도우미 (Windows PowerShell 5.1+ / PowerShell 7)
 # 사용법: .\oracle.ps1          (처음이면 설정 마법사가 먼저 실행돼요)
 #         .\oracle.ps1 setup    (설정을 다시 하고 싶을 때)
+#         .\oracle.ps1 notify   (알림 Discord/텔레그램/Slack 만 설정할 때)
 # 실행이 막히면: powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
@@ -13,7 +14,8 @@ $Dir = Join-Path $PSScriptRoot '.oracle'
 $OldDir = Join-Path $HOME 'oracle'   # 이전 버전의 저장 위치
 $FREE_OC = 4; $FREE_MEM = 24; $FREE_BOOT = 200
 $script:C = @{}
-$script:MsgId = ''
+$script:MsgId = ''; $script:TgId = ''; $script:SlTs = ''; $script:SlCh = ''; $script:DpRetry = $false; $script:LastErr = ''
+$NotifyKeys = @('HOOK', 'TG_TOKEN', 'TG_CHAT', 'SLACK_WEBHOOK', 'SLACK_TOKEN', 'SLACK_CHANNEL')
 $script:Picked = $false   # 3번에서 인스턴스를 골랐는지
 $Utf8 = New-Object Text.UTF8Encoding $false
 
@@ -52,20 +54,124 @@ function Load-Env {
     }
   }
 }
-function Dpost([string]$text) {
-  $hook = $script:C['HOOK']
-  if (-not $hook) { return }
+# ───────── 알림 (Discord / 텔레그램 / Slack) ─────────
+# .env 값: HOOK(Discord 웹훅) / TG_TOKEN, TG_CHAT(텔레그램 봇) / SLACK_WEBHOOK 또는 SLACK_TOKEN, SLACK_CHANNEL
+function Send-Json([string]$method, [string]$uri, $obj, [hashtable]$headers = @{}) {
   try {
-    $body = [Text.Encoding]::UTF8.GetBytes((@{ content = $text } | ConvertTo-Json -Compress))
-    if (-not $script:MsgId) {
-      $r = Invoke-RestMethod -Method Post -Uri ($hook + '?wait=true') -ContentType 'application/json; charset=utf-8' -Body $body
-      $script:MsgId = [string]$r.id
-    } else {
-      Invoke-RestMethod -Method Patch -Uri ($hook + '/messages/' + $script:MsgId) -ContentType 'application/json; charset=utf-8' -Body $body | Out-Null
-    }
-  } catch { }
+    $body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $obj -Compress))
+    return Invoke-RestMethod -Method $method -Uri $uri -ContentType 'application/json; charset=utf-8' -Body $body -Headers $headers -TimeoutSec 15
+  } catch {
+    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $script:LastErr = $_.ErrorDetails.Message } else { $script:LastErr = $_.Exception.Message }
+    return $null
+  }
 }
-function Notify([string]$text) { $save = $script:MsgId; $script:MsgId = ''; Dpost $text; $script:MsgId = $save }
+function Slack-Esc([string]$s) { return $s.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;') }
+function Tg-Chat([string]$c) { if ($c -match '^-?\d+$') { return [long]$c }; return $c }
+# 알림 보내기: Discord / 텔레그램 / Slack 중 설정된 곳 모두
+#  - Discord·텔레그램·Slack(봇 토큰)은 메시지 한 개를 계속 고쳐요
+#  - Slack Incoming Webhook 은 고칠 수 없어서, 재시도 중간 소식($script:DpRetry)은 건너뛰고 새 메시지로 보내요
+function Dpost([string]$text) {
+  $c = $script:C
+  if ($c['HOOK']) {
+    if (-not $script:MsgId) { $r = Send-Json Post ($c['HOOK'] + '?wait=true') @{ content = $text }; if ($r) { $script:MsgId = [string]$r.id } }
+    else { Send-Json Patch ($c['HOOK'] + '/messages/' + $script:MsgId) @{ content = $text } | Out-Null }
+  }
+  if ($c['TG_TOKEN'] -and $c['TG_CHAT']) {
+    $tg = 'https://api.telegram.org/bot' + $c['TG_TOKEN']
+    if (-not $script:TgId) { $r = Send-Json Post "$tg/sendMessage" @{ chat_id = (Tg-Chat $c['TG_CHAT']); text = $text }; if ($r -and $r.ok) { $script:TgId = [string]$r.result.message_id } }
+    else { Send-Json Post "$tg/editMessageText" @{ chat_id = (Tg-Chat $c['TG_CHAT']); message_id = [long]$script:TgId; text = $text } | Out-Null }
+  }
+  if ($c['SLACK_TOKEN'] -and $c['SLACK_CHANNEL']) {
+    $h = @{ Authorization = 'Bearer ' + $c['SLACK_TOKEN'] }
+    if (-not $script:SlTs) {
+      $r = Send-Json Post 'https://slack.com/api/chat.postMessage' @{ channel = $c['SLACK_CHANNEL']; text = (Slack-Esc $text) } $h
+      if ($r -and $r.ok) { $script:SlTs = [string]$r.ts; $script:SlCh = [string]$r.channel }
+    } else { Send-Json Post 'https://slack.com/api/chat.update' @{ channel = $script:SlCh; ts = $script:SlTs; text = (Slack-Esc $text) } $h | Out-Null }
+  } elseif ($c['SLACK_WEBHOOK'] -and -not $script:DpRetry) {
+    Send-Json Post $c['SLACK_WEBHOOK'] @{ text = (Slack-Esc $text) } | Out-Null
+  }
+}
+# 새 상태 메시지를 시작할 때 (생성/사양 변경마다 메시지 한 개)
+function Reset-Msgs { $script:MsgId = ''; $script:TgId = ''; $script:SlTs = ''; $script:SlCh = '' }
+# 한 번만 보내는 알림 (부트 볼륨 확장 완료 등): 상태 메시지와 별도로 새 메시지
+function Notify([string]$text) {
+  $save = @($script:MsgId, $script:TgId, $script:SlTs, $script:SlCh, $script:DpRetry)
+  Reset-Msgs; $script:DpRetry = $false; Dpost $text
+  $script:MsgId, $script:TgId, $script:SlTs, $script:SlCh, $script:DpRetry = $save
+}
+function Notify-State($v) { if ($v) { return '설정됨' }; return '없음' }
+# .env 에 안전하게 쓸 수 없는 문자(" $ ` \)가 있으면 거절해요
+function Safe-Val([string]$v) { if ($v -match '["$`\\]') { Write-Host ' ! 쓸 수 없는 문자(" $ ` \)가 있어서 건너뛰어요'; return $false }; return $true }
+
+# 알림 설정 (setup 마지막 단계, 또는 .\oracle.ps1 notify). Enter=그대로 두기(처음이면 건너뛰기), -=지우기
+function Notify-Setup {
+  $c = $script:C
+  foreach ($k in $NotifyKeys) { if (-not $c.ContainsKey($k)) { $c[$k] = '' } }
+  Write-Host ''; Write-Host '──── 알림 설정 (모두 선택이에요. Enter=그대로 두기/건너뛰기, -=지우기) ────'
+  Write-Host '진행 상황을 Discord, 텔레그램, Slack 으로 받을 수 있어요. 여러 곳을 같이 써도 돼요.'
+  $v = ([string](Read-Host "1) Discord 웹훅 주소 (지금: $(Notify-State $c['HOOK']))") -replace '^OCI_API_KEY', '' -replace '\s', '')
+  if ($v -eq '-') { $c['HOOK'] = '' }
+  elseif ($v -like 'https://*') { if (Safe-Val $v) { $c['HOOK'] = $v } }
+  elseif ($v) { Write-Host ' ! 웹훅 주소는 https:// 로 시작해야 해요. 건너뛰어요' }
+  $v = ([string](Read-Host "2) 텔레그램 봇 토큰 (BotFather 에서 받은 123456:ABC..., 지금: $(Notify-State $c['TG_TOKEN']))") -replace '\s', '')
+  if ($v -eq '-') { $c['TG_TOKEN'] = ''; $c['TG_CHAT'] = '' }
+  elseif ($v -match '^\d+:[A-Za-z0-9_-]+$') {
+    Read-Host '   텔레그램에서 그 봇에게 아무 메시지나 보낸 뒤 Enter 를 누르세요 (채팅 ID를 자동으로 찾아요)' | Out-Null
+    $cid = ''
+    try {
+      $u = Invoke-RestMethod -Uri "https://api.telegram.org/bot$v/getUpdates" -TimeoutSec 15
+      foreach ($x in @($u.result)) { foreach ($k in 'message', 'channel_post', 'my_chat_member', 'edited_message') { if ($x.$k -and $x.$k.chat -and $null -ne $x.$k.chat.id) { $cid = [string]$x.$k.chat.id } } }
+    } catch { }
+    if ($cid) { Write-Host "   ✔ 채팅 ID: $cid" }
+    else { $cid = ([string](Read-Host '   채팅 ID를 못 찾았어요. 직접 입력하세요 (숫자 또는 @채널이름, Enter=건너뛰기)') -replace '\s', '') }
+    if ($cid -match '^-?\d+$' -or $cid -match '^@[A-Za-z0-9_]+$') { $c['TG_TOKEN'] = $v; $c['TG_CHAT'] = $cid }
+    else { Write-Host ' ! 채팅 ID가 없어서 텔레그램은 건너뛰어요' }
+  }
+  elseif ($v) { Write-Host ' ! 봇 토큰 형식이 아니에요 (숫자:문자 형태). 건너뛰어요' }
+  $v = ([string](Read-Host "3) Slack Incoming Webhook 주소 또는 봇 토큰 xoxb-... (지금: $(Notify-State ([string]$c['SLACK_WEBHOOK'] + [string]$c['SLACK_TOKEN'])))") -replace '\s', '')
+  if ($v -eq '-') { $c['SLACK_WEBHOOK'] = ''; $c['SLACK_TOKEN'] = ''; $c['SLACK_CHANNEL'] = '' }
+  elseif ($v -like 'https://hooks.slack.com/*') {
+    if (Safe-Val $v) {
+      $c['SLACK_WEBHOOK'] = $v; $c['SLACK_TOKEN'] = ''; $c['SLACK_CHANNEL'] = ''
+      Write-Host '   (Incoming Webhook 은 메시지를 고칠 수 없어서 시작·완료·중단 소식만 새 메시지로 보내요.'
+      Write-Host '    한 메시지로 진행 상황을 계속 보려면 봇 토큰 xoxb-... 를 쓰세요)'
+    }
+  }
+  elseif ($v -like 'xoxb-*' -or $v -like 'xoxp-*') {
+    $ch = ([string](Read-Host '   보낼 채널 ID 또는 이름 (예: C0123ABCD 또는 #alerts, 봇을 그 채널에 초대해 두세요)') -replace '\s', '')
+    if ($ch -and (Safe-Val $v) -and (Safe-Val $ch)) { $c['SLACK_TOKEN'] = $v; $c['SLACK_CHANNEL'] = $ch; $c['SLACK_WEBHOOK'] = '' }
+    else { Write-Host ' ! 채널이 없어서 Slack 은 건너뛰어요' }
+  }
+  elseif ($v) { Write-Host ' ! https://hooks.slack.com/... 주소나 xoxb- 로 시작하는 봇 토큰이어야 해요. 건너뛰어요' }
+  foreach ($k in $NotifyKeys) { Set-EnvVar $k ([string]$c[$k]) }
+  Notify-Test
+}
+
+# 설정된 곳마다 테스트 메시지를 보내고 결과를 알려 줘요
+function Notify-Test {
+  $c = $script:C; $t = '🔔 oracle.sh 알림 테스트예요. 서버 생성·확장 소식을 여기로 보내요.'
+  if (-not ([string]$c['HOOK'] + [string]$c['TG_TOKEN'] + [string]$c['SLACK_WEBHOOK'] + [string]$c['SLACK_TOKEN'])) {
+    Write-Host '알림 없이 진행해요. 나중에 .\oracle.ps1 notify 로 설정할 수 있어요.'; return
+  }
+  Write-Host '테스트 메시지를 보내요...'
+  $cut = { param($s) $s = [string]$s; if ($s.Length -gt 150) { $s.Substring(0, 150) } else { $s } }
+  if ($c['HOOK']) {
+    $r = Send-Json Post ($c['HOOK'] + '?wait=true') @{ content = $t }
+    if ($r -and $r.id) { Write-Host ' ✔ Discord' } else { Write-Host " ✗ Discord 실패: $(& $cut $script:LastErr)" }
+  }
+  if ($c['TG_TOKEN'] -and $c['TG_CHAT']) {
+    $r = Send-Json Post ('https://api.telegram.org/bot' + $c['TG_TOKEN'] + '/sendMessage') @{ chat_id = (Tg-Chat $c['TG_CHAT']); text = $t }
+    if ($r -and $r.ok) { Write-Host ' ✔ 텔레그램' } else { Write-Host " ✗ 텔레그램 실패: $(& $cut $script:LastErr)" }
+  }
+  if ($c['SLACK_TOKEN'] -and $c['SLACK_CHANNEL']) {
+    $script:LastErr = ''
+    $r = Send-Json Post 'https://slack.com/api/chat.postMessage' @{ channel = $c['SLACK_CHANNEL']; text = $t } @{ Authorization = 'Bearer ' + $c['SLACK_TOKEN'] }
+    if ($r -and $r.ok) { Write-Host ' ✔ Slack' } else { Write-Host " ✗ Slack 실패: $(if ($r) { $r.error } else { & $cut $script:LastErr }) (봇을 채널에 초대했는지, chat:write 권한이 있는지 확인하세요)" }
+  } elseif ($c['SLACK_WEBHOOK']) {
+    $r = Send-Json Post $c['SLACK_WEBHOOK'] @{ text = $t }
+    if ([string]$r -eq 'ok') { Write-Host ' ✔ Slack' } else { Write-Host " ✗ Slack 실패: $(& $cut $script:LastErr)" }
+  }
+}
 # Discord 상태 메시지 (메시지 한 개를 계속 고쳐요)
 #   서버: 이름 (사양) / 시도: N회 | 경과: 1h 12m / 마지막 결과: ... / 갱신: 12-16 15:58:55 KST
 #   결과가 여러 줄이면 "마지막 결과:" 다음 줄부터 "| 항목" 으로 한 줄씩 보여 줘요
@@ -80,7 +186,7 @@ function Dstatus([string]$title, [int]$n, [datetime]$t0, [string]$result, [int]$
   if ($el.TotalHours -ge 1) { $els = '{0}h {1}m' -f [int][math]::Floor($el.TotalHours), $el.Minutes } else { $els = '{0}m' -f [int][math]::Floor($el.TotalMinutes) }
   if ($result.Contains("`n")) { $r = "`n" + $result } else { $r = ' ' + $result }
   $kst = [DateTime]::UtcNow.AddHours(9).ToString('MM-dd HH:mm:ss')
-  $nx = ''; if ($next -ge 0) { $nx = " | 다음 시도: $(Format-Secs $next) 뒤" }
+  $nx = ''; $script:DpRetry = $false; if ($next -ge 0) { $nx = " | 다음 시도: $(Format-Secs $next) 뒤"; $script:DpRetry = $true }
   Dpost ("서버: {0}`n시도: {1}회 | 경과: {2}`n마지막 결과:{3}`n갱신: {4} KST{5}" -f $title, $n, $els, $r, $kst, $nx)
 }
 # 접속 안내 (세 줄): | 상태 RUNNING / | 공인 IP x / | ssh -i oracle_pz ubuntu@x
@@ -279,14 +385,16 @@ function Run-Setup {
       Write-Host ' ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)'
     }
   }
-  Write-Host ''; $hook = Read-Host 'Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기)'
-  $hook = ([string]$hook -replace '^OCI_API_KEY', '' -replace '\s', '')
-  if ($hook -and $hook -notlike 'https://*') { Write-Host " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $EnvFile 의 HOOK 에 넣을 수 있어요)"; $hook = '' }
-  $envText = "CID=`"$ten`"`nAD=`"$ad`"`nSUBNET_ID=`"$sub`"`nSSH_KEY_FILE=`"$($priv + '.pub')`"`nHOOK=`"$hook`"`nOCI_CLI_CONFIG_FILE=`"$conf`"`n"
+  # 다시 setup 하는 경우 기존 알림 설정을 기억해 둬요 (아래 알림 설정에서 Enter=그대로)
+  $oldN = @{}
+  if (Test-Path $EnvFile) { foreach ($l in Get-Content $EnvFile -Encoding UTF8) { if ($l -match ('^\s*(' + ($NotifyKeys -join '|') + ')="(.*)"\s*$')) { $oldN[$Matches[1]] = $Matches[2] } } }
+  $envText = "CID=`"$ten`"`nAD=`"$ad`"`nSUBNET_ID=`"$sub`"`nSSH_KEY_FILE=`"$($priv + '.pub')`"`nOCI_CLI_CONFIG_FILE=`"$conf`"`n"
   if ($iname) { $envText += "INSTANCE_NAME=`"$iname`"`n" }
   Save-Text $EnvFile $envText; Lock-File $EnvFile
+  foreach ($k in $NotifyKeys) { $script:C[$k] = [string]$oldN[$k] }
+  Notify-Setup
   Write-Host ''; Write-Host "설정 완료! $PSScriptRoot 에 저장했어요:"
-  Write-Host ' ├ .env          (CID, 서브넷, 웹훅 등)'
+  Write-Host ' ├ .env          (CID, 서브넷, 알림 등)'
   Write-Host ' └ .oracle\'
   Write-Host '    ├ config     (OCI 인증 정보)'
   Write-Host '    └ oci.pem    (개인 키)'
@@ -327,7 +435,7 @@ function Grow-Boot($id, [int]$target) {
 }
 
 function Do-Resize([int]$oc, [int]$mem, [string]$name) {
-  $script:MsgId = ''; $t0 = Get-Date; $n = 0; $wait = 15; $unk = 0
+  Reset-Msgs; $t0 = Get-Date; $n = 0; $wait = 15; $unk = 0
   $iid = Find-Instance $name
   if (-not $iid) { Write-Host "인스턴스를 못 찾았어요: $name"; return $false }
   $d0 = Get-Inst $iid; $co0 = 0; $cm0 = 0
@@ -373,7 +481,7 @@ function Do-Resize([int]$oc, [int]$mem, [string]$name) {
 }
 
 function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
-  $script:MsgId = ''; $t0 = Get-Date; $n = 0; $wait = 60; $unk = 0
+  Reset-Msgs; $t0 = Get-Date; $n = 0; $wait = 60; $unk = 0
   foreach ($k in 'CID', 'AD', 'SUBNET_ID', 'SSH_KEY_FILE') { if (-not $script:C[$k]) { Write-Host "$k 값이 비어 있어요 ($EnvFile 확인)"; return $false } }
   $r = Invoke-Oci @('compute', 'image', 'list', '--compartment-id', $script:C['CID'], '--operating-system', 'Canonical Ubuntu', '--operating-system-version', '22.04', '--shape', 'VM.Standard.A1.Flex', '--sort-by', 'TIMECREATED', '--sort-order', 'DESC', '--limit', '1')
   $j = ParseJson $r.Out
@@ -466,6 +574,11 @@ if (-not (Test-Path $EnvFile) -and (Test-Path (Join-Path $OldDir '.env'))) {
   Write-Host "이전 설정($OldDir)을 이 폴더로 복사했어요. 잘 동작하면 $OldDir 폴더는 지워도 돼요."
 }
 $cmd = ''; if ($args.Count -gt 0) { $cmd = [string]$args[0] }
+# .\oracle.ps1 notify : 알림(Discord/텔레그램/Slack)만 다시 설정해요
+if ($cmd -eq 'notify') {
+  if (-not (Test-Path $EnvFile)) { Write-Host '설정 파일이 없어요. 먼저 .\oracle.ps1 을 실행해서 설정을 마쳐 주세요.'; exit 1 }
+  Load-Env; Notify-Setup; exit 0
+}
 if ($cmd -eq 'setup') { if (-not (Run-Setup)) { exit 1 }; exit 0 }
 if (-not (Test-Path $EnvFile)) { if (-not (Run-Setup)) { exit 1 } }
 Load-Env
