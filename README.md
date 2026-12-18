@@ -74,6 +74,7 @@ powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 - 사양 입력 시 RAM은 OCPU 1개당 최소 1GB가 필요해요(예: 4 OCPU면 RAM 4GB 이상).
 - 한도를 넘으면 과금될 수 있어요(특히 유료 전환한 계정). 사용량은 직접 확인하세요.
 - **오라클 콘솔의 "부트 볼륨 바꾸기"에서 기존 볼륨을 삭제하면 데이터가 사라져요.** 이 스크립트는 그 기능을 쓰지 않아요.
+- **"OCI 인증 설정 파일(config)이 없어요" / "API 키 파일이 없어요"** 가 나오면 `./oracle.sh setup`(Windows: `.\oracle.ps1 setup`)으로 API 키를 다시 등록하세요. 이미 만든 서버가 있으면 3번을 고르면 돼요.
 
 ## 보안
 

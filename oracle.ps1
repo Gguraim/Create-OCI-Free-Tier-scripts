@@ -439,6 +439,23 @@ if ($cmd -eq 'setup') { if (-not (Run-Setup)) { exit 1 }; exit 0 }
 if (-not (Test-Path $EnvFile)) { if (-not (Run-Setup)) { exit 1 } }
 Load-Env
 if (-not $script:C['CID']) { Write-Host "CID 값이 비어 있어요 ($EnvFile)"; exit 1 }
+# 인증 설정을 미리 확인해요. 없으면 oci 가 "새로 만들까요?" 같은 질문을 띄우고 멈추거나 그만둬요
+$ocfg = [string]$env:OCI_CLI_CONFIG_FILE; if (-not $ocfg) { $ocfg = Join-Path $HOME '.oci\config' }
+if ($ocfg -like '~*') { $ocfg = $HOME + $ocfg.Substring(1); $env:OCI_CLI_CONFIG_FILE = $ocfg }
+if (-not (Test-Path -LiteralPath $ocfg)) {
+  Write-Host "OCI 인증 설정 파일(config)이 없어요: $ocfg"
+  Write-Host ".\oracle.ps1 setup 을 실행해서 API 키를 다시 등록해 주세요. (새 설정은 $Dir 에 저장돼요)"; exit 1
+}
+$okey = [string](@(Get-Content -LiteralPath $ocfg -Encoding UTF8 | Where-Object { $_ -match '^\s*key_file\s*=' }) | Select-Object -First 1)
+$okey = ($okey -replace '^\s*key_file\s*=\s*', '').Trim(); if ($okey -like '~*') { $okey = $HOME + $okey.Substring(1) }
+if (-not $okey -or -not (Test-Path -LiteralPath $okey)) {
+  Write-Host "config 에 적힌 API 키 파일이 없어요: $(if ($okey) { $okey } else { '(key_file 줄이 없어요)' })"
+  Write-Host "config 위치: $ocfg"; Write-Host '.\oracle.ps1 setup 을 실행해서 API 키를 다시 등록해 주세요.'; exit 1
+}
+if ((Select-String -LiteralPath $okey -Pattern 'ENCRYPTED' -Quiet) -and -not (Select-String -LiteralPath $ocfg -Pattern '^\s*pass_phrase' -Quiet)) {
+  Write-Host "API 키 파일에 비밀번호가 걸려 있는데 config 에 pass_phrase 가 없어요: $okey"
+  Write-Host '오라클 콘솔에서 받은 키(비밀번호 없음)로 .\oracle.ps1 setup 을 다시 해 주세요.'; exit 1
+}
 
 switch ($cmd) {
   '__create' { $ok = Do-Create ([int]$args[1]) ([int]$args[2]) ([int]$args[3]) ([string]$args[4])

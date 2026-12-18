@@ -9,10 +9,14 @@ export PATH="$HOME/bin:$HOME/oci-env/bin:$HOME/lib/oracle-cli/bin:/opt/homebrew/
 ENV_FILE="$BASE/.env"
 D="$BASE/.oracle"
 OLD_D="$HOME/oracle"   # 이전 버전의 저장 위치
+# oci 가 화면에 안 보이는 질문(설정 파일 생성, 키 비밀번호 등)을 띄우고 멈추지 않도록 모든 호출의 입력을 막아요
+oci() { command oci "$@" </dev/null; }
 FREE_OC=4; FREE_MEM=24
 # oci 오류 출력(JSON 여러 줄)에서 사람이 읽을 한 줄을 골라요: "message" 줄, 없으면 마지막 줄
 oci_err_line() {
-  local m; m=$(grep -m1 '"message"' "$1"); [ -z "$m" ] && m=$(grep -v '^[[:space:]]*$' "$1" | tail -1)
+  local m; m=$(grep -m1 '"message"' "$1")
+  [ -z "$m" ] && m=$(grep -m1 -iE '^ERROR|Could not|passphrase|Do you want' "$1")
+  [ -z "$m" ] && m=$(grep -v '^[[:space:]]*$' "$1" | tail -1)
   printf '%s' "$m" | sed 's/^[[:space:]]*//' | cut -c1-300
 }
 # A1 인스턴스를 조회해서 고르게 해요. 고른 값은 PICK_ID / PICK_NAME / PICK_AD 에 넣어요
@@ -72,7 +76,7 @@ run_setup() (
 # oracle_setup.sh - 처음 쓰는 사람을 위한 설정 마법사
 ENVF="$ENV_FILE"
 export OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING=True
-command -v oci >/dev/null || {
+type -P oci >/dev/null || {
   echo "OCI CLI(oci 명령)가 설치되어 있지 않아요. 먼저 설치해 주세요:"
   if [ "$(uname -s)" = "Darwin" ]; then echo "  brew install oci-cli"; fi
   echo '  bash -c "$(curl -L https://raw.githubusercontent.com/oracle/oci-cli/master/scripts/install/install.sh)"'
@@ -260,6 +264,26 @@ fi
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 [ -n "$OCI_CLI_CONFIG_FILE" ] && export OCI_CLI_CONFIG_FILE
 [ -f "$D/config" ] && { OCI_CLI_CONFIG_FILE="$D/config"; export OCI_CLI_CONFIG_FILE; }
+# 인증 설정을 미리 확인해요. 없으면 oci 가 "새로 만들까요?" 같은 질문을 띄우고 그만둬요(Abort)
+OCFG="${OCI_CLI_CONFIG_FILE:-$HOME/.oci/config}"; OCFG="${OCFG/#\~/$HOME}"
+export OCI_CLI_CONFIG_FILE="$OCFG"
+if [ ! -f "$OCFG" ]; then
+  echo "OCI 인증 설정 파일(config)이 없어요: $OCFG"
+  echo "./oracle.sh setup 을 실행해서 API 키를 다시 등록해 주세요. (새 설정은 $D/ 에 저장돼요)"
+  exit 1
+fi
+OKEY=$(sed -n 's/^[[:space:]]*key_file[[:space:]]*=[[:space:]]*//p' "$OCFG" | head -1); OKEY="${OKEY/#\~/$HOME}"
+if [ -z "$OKEY" ] || [ ! -f "$OKEY" ]; then
+  echo "config 에 적힌 API 키 파일이 없어요: ${OKEY:-(key_file 줄이 없어요)}"
+  echo "config 위치: $OCFG"
+  echo "./oracle.sh setup 을 실행해서 API 키를 다시 등록해 주세요."
+  exit 1
+fi
+if grep -q 'ENCRYPTED' "$OKEY" && ! grep -q '^[[:space:]]*pass_phrase' "$OCFG"; then
+  echo "API 키 파일에 비밀번호가 걸려 있는데 config 에 pass_phrase 가 없어요: $OKEY"
+  echo "오라클 콘솔에서 받은 키(비밀번호 없음)로 ./oracle.sh setup 을 다시 해 주세요."
+  exit 1
+fi
 
 dpost() {
   [ -z "$HOOK" ] && return 0
