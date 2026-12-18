@@ -2,13 +2,17 @@
 # oracle.sh - Oracle Cloud 무료(Always Free) A1 서버 생성/확장 도우미 (Linux / macOS)
 # 사용법: ./oracle.sh        (처음이면 설정 마법사가 먼저 실행돼요)
 #         ./oracle.sh setup  (설정을 다시 하고 싶을 때)
-SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+BASE="$(cd "$(dirname "$0")" && pwd)"
+SELF="$BASE/$(basename "$0")"
 export PATH="$HOME/bin:$HOME/oci-env/bin:$HOME/lib/oracle-cli/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-ENV_FILE="$HOME/oracle/.env"
+# .env는 스크립트 폴더에, OCI 인증 정보(config, oci.pem)는 .oracle/ 에 저장해요 (SSH 키만 ~/.ssh)
+ENV_FILE="$BASE/.env"
+D="$BASE/.oracle"
+OLD_D="$HOME/oracle"   # 이전 버전의 저장 위치
 FREE_OC=4; FREE_MEM=24
 run_setup() (
 # oracle_setup.sh - 처음 쓰는 사람을 위한 설정 마법사
-D="$HOME/oracle"; ENVF="$D/.env"
+ENVF="$ENV_FILE"
 export OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING=True
 command -v oci >/dev/null || {
   echo "OCI CLI(oci 명령)가 설치되어 있지 않아요. 먼저 설치해 주세요:"
@@ -23,9 +27,9 @@ echo " 2) 아니요, 이미 설정했어요"
 read -r -p "선택 [1]: " A; A="${A:-1}"
 if [ "$A" = "2" ]; then
   [ -f "$ENVF" ] && { echo "설정이 이미 있어요: $ENVF"; exit 0; }
-  if [ -f "$HOME/.oracle.env" ] && [ ! -L "$HOME/.oracle.env" ]; then
-    mv "$HOME/.oracle.env" "$ENVF"; chmod 600 "$ENVF"; ln -s "$ENVF" "$HOME/.oracle.env"
-    echo "기존 설정을 $ENVF 로 옮겼어요 (옛 경로도 그대로 동작해요)"; exit 0
+  if [ -f "$HOME/.oracle.env" ]; then
+    ( umask 177; cat "$HOME/.oracle.env" > "$ENVF" )
+    echo "기존 설정(~/.oracle.env)을 $ENVF 로 복사했어요"; exit 0
   fi
   echo "기존 설정을 찾지 못했어요. 1번(처음)으로 진행해 주세요."; exit 1
 fi
@@ -129,7 +133,7 @@ case "$HOOK" in
   ""|https://*) ;;
   *) echo " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $ENVF 의 HOOK 에 넣을 수 있어요)"; HOOK="" ;;
 esac
-cat > "$ENVF" <<ENV
+( umask 177; cat > "$ENVF" ) <<ENV
 CID="$TEN"
 AD="$AD"
 SUBNET_ID="$SUBNET"
@@ -138,21 +142,35 @@ HOOK="$HOOK"
 OCI_CLI_CONFIG_FILE="$D/config"
 ENV
 chmod 600 "$ENVF"
-[ -e "$HOME/.oracle.env" ] && [ ! -L "$HOME/.oracle.env" ] && mv "$HOME/.oracle.env" "$HOME/.oracle.env.bak"
-ln -sf "$ENVF" "$HOME/.oracle.env"
-echo; echo "설정 완료! ~/oracle/ 폴더에 저장했어요:"
-echo " ├ .env    (CID, 서브넷 등)"
-echo " ├ config  (OCI 인증 정보)"
-echo " └ oci.pem (개인 키, 권한 600)"
+echo; echo "설정 완료! $BASE 에 저장했어요:"
+echo " ├ .env          (CID, 서브넷, 웹훅 등)"
+echo " └ .oracle/"
+echo "    ├ config     (OCI 인증 정보)"
+echo "    └ oci.pem    (개인 키, 권한 600)"
 echo "이제 서버 사양을 고르세요."
 )
 
+# 이전 버전은 홈 폴더(~/oracle)에 저장했어요. 여기에 설정이 없으면 복사해 와요
+# (옮기지 않고 복사: 업데이트 전에 시작한 백그라운드 작업이 예전 경로를 계속 쓸 수 있어요)
+if [ ! -f "$ENV_FILE" ] && [ -f "$OLD_D/.env" ]; then
+  mkdir -p "$D"; chmod 700 "$D"
+  cp -p "$OLD_D/.env" "$ENV_FILE"
+  for f in config oci.pem; do [ -f "$OLD_D/$f" ] && cp -p "$OLD_D/$f" "$D/$f"; done
+  echo "이전 설정($OLD_D)을 이 폴더로 복사했어요. 잘 동작하면 $OLD_D 폴더는 지워도 돼요."
+fi
 if [ "$1" = "setup" ] || { [ ! -f "$ENV_FILE" ] && [ -t 0 ]; }; then
   run_setup || exit 1
   [ "$1" = "setup" ] && exit 0
 fi
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 [ -n "$OCI_CLI_CONFIG_FILE" ] && export OCI_CLI_CONFIG_FILE
+# 폴더를 옮겨도 동작하도록 config와 키 경로를 현재 폴더 기준으로 맞춰요
+if [ -f "$D/config" ]; then
+  OCI_CLI_CONFIG_FILE="$D/config"; export OCI_CLI_CONFIG_FILE
+  if [ -f "$D/oci.pem" ] && ! grep -qxF "key_file=$D/oci.pem" "$D/config"; then
+    ( umask 177; awk -v k="key_file=$D/oci.pem" '/^key_file=/{print k; next} {print}' "$D/config" > "$D/config.tmp" ) && mv "$D/config.tmp" "$D/config"
+  fi
+fi
 
 dpost() {
   [ -z "$HOOK" ] && return 0
@@ -171,7 +189,7 @@ do_create() (
 OC="$1"; MEM="$2"; BOOT="$3"; NAME="$4"
 MSG_ID=""; T0=$(date +%s); N=0; WAIT=60; MAXW=300; UNK=0
 for v in CID AD SUBNET_ID SSH_KEY_FILE; do
-  [ -z "${!v}" ] && { echo "$v 값이 비어 있어요 (~/oracle/.env 확인)"; exit 1; }
+  [ -z "${!v}" ] && { echo "$v 값이 비어 있어요 ($ENV_FILE 확인)"; exit 1; }
 done
 IMG=$(oci compute image list --compartment-id "$CID" --operating-system "Canonical Ubuntu" --operating-system-version "22.04" --shape "VM.Standard.A1.Flex" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output 2>/dev/null)
 { [ -z "$IMG" ] || [ "$IMG" = "null" ]; } && { echo "Ubuntu 이미지를 못 찾았어요"; exit 1; }
@@ -362,7 +380,7 @@ if [ -n "$EXIST" ]; then
   echo "변경 예정: ${FREE_OC} OCPU / ${FREE_MEM}GB RAM / 부트 볼륨 ${FREE_BOOT}GB (재부팅돼요)"
   if [ -t 0 ]; then read -r -p "최대치로 키울까요? [y/N]: " G; else G="$GROW"; fi
   if [ "$G" = "y" ] || [ "$G" = "Y" ]; then
-    GLOG="$HOME/resize.log"
+    GLOG="$BASE/resize.log"
     if [ -t 1 ]; then
       nohup "$SELF" __grow "$NAME" >> "$GLOG" 2>&1 &
       echo "백그라운드에서 키우기를 시작했어요 (PID $!)"
@@ -402,7 +420,7 @@ fi
 [ "$GROW" = "Y" ] && GROW="y"
 [ "$GROW" != "y" ] && GROW="n"
 echo "생성 설정: ${NAME} / ${OCPUS} OCPU / ${MEM_GB}GB / 부트 ${BOOT_GB}GB / 생성 후 최대치로 키우기: ${GROW}"
-LOG="$HOME/oracle.log"
+LOG="$BASE/oracle.log"
 if [ -t 1 ]; then
   nohup "$SELF" __create "$OCPUS" "$MEM_GB" "$BOOT_GB" "$NAME" "$GROW" > "$LOG" 2>&1 &
   echo "백그라운드에서 생성을 시작했어요 (PID $!)"

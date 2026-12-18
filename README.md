@@ -30,7 +30,7 @@ chmod +x oracle.sh
 ```
 
 - macOS는 `python3`가 없으면 `xcode-select --install` 또는 `brew install python`이 필요해요. OCI CLI는 `brew install oci-cli`로 설치할 수 있어요.
-- 로그 보기: `tail -f ~/oracle.log` (키우기는 `~/resize.log`)
+- 로그 보기: `tail -f oracle.log` (키우기는 `resize.log`, 저장소 폴더에서 실행)
 - 중단: `pkill -f oracle.sh`
 
 ### Windows (PowerShell)
@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 
 - **Windows Terminal + PowerShell 5.1 이상**을 권장해요. SSH 키 생성에 Windows 기본 OpenSSH 클라이언트가 필요해요.
 - 백그라운드로 도는 동안 PC를 켜 두세요(절전/종료되면 멈춰요).
-- 로그 보기: `Get-Content $HOME\oracle.log -Encoding UTF8 -Wait -Tail 20` (`-Encoding UTF8`이 없으면 한글이 깨져요)
+- 로그 보기: `Get-Content .\oracle.log -Encoding UTF8 -Wait -Tail 20` (`-Encoding UTF8`이 없으면 한글이 깨져요)
 - 중단: 실행할 때 화면에 나온 `Stop-Process -Id <PID>` 명령을 쓰세요.
 - ⚠️ Windows 버전은 아직 실제 환경에서 충분히 테스트되지 않았어요. 문제가 생기면 이슈로 알려 주세요.
 - WSL을 쓰면 Linux용 `oracle.sh`를 그대로 쓸 수 있어요.
@@ -54,7 +54,8 @@ powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 2. 오라클 콘솔의 **내 프로필 → API 키 → API 키 추가 → API 키 쌍 생성 → 개인 키 다운로드 → 추가**를 누르면 **구성 파일 미리보기**가 나와요. 그 내용 전체를 붙여 넣으세요.
 3. 다운로드한 개인 키(`.pem`) 내용을 붙여 넣으세요.
 4. 서브넷이 없으면 인터넷 연결이 포함된 네트워크를 자동으로 만들어요(SSH 22번 포트는 열려요).
-5. 설정은 `~/oracle/` 폴더(Windows는 `%USERPROFILE%\oracle`)에 저장돼요.
+5. 설정은 **이 저장소 폴더 안**에 저장돼요. `.env`(CID, 서브넷, 웹훅 등)는 폴더 바로 아래에, OCI 인증 정보(`config`, `oci.pem`)는 `.oracle/` 폴더에 들어가요. 이름이 점(.)으로 시작해서 macOS/Linux에서는 숨김 파일로 보여요(`ls -a`로 확인). 서버 접속용 SSH 키만 `~/.ssh/oracle_pz`(Windows는 `%USERPROFILE%\.ssh\oracle_pz`)에 따로 저장돼요. 저장소 폴더를 지워도 서버에 접속할 수 있게 하려는 거예요.
+   - 이전 버전을 쓰던 분은 처음 실행할 때 `~/oracle/`의 설정이 자동으로 복사돼요. 잘 동작하면 `~/oracle/` 폴더는 지워도 돼요.
 
 설정을 다시 하려면 `./oracle.sh setup` (Windows는 `.\oracle.ps1 setup`).
 
@@ -70,7 +71,9 @@ powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 
 ## 보안
 
-- `~/oracle/.env`, `config`, `oci.pem`에는 **비밀 정보**가 들어 있어요. 절대 공유하거나 깃허브에 올리지 마세요(`.gitignore`에 이미 제외돼 있어요).
+- `.env` 파일과 `.oracle/` 폴더(`config`, `oci.pem`)에는 **비밀 정보**가 들어 있어요. 절대 공유하거나 깃허브에 올리지 마세요(`.gitignore`에 이미 제외돼 있어요).
+- **저장소 폴더를 zip으로 압축해서 공유하면 키도 같이 나가요.** `.gitignore`는 git에 올라가는 것만 막아 줘요. 공유할 때는 `.env`와 `.oracle/`을 빼거나 깃허브 주소를 알려 주세요.
+- 저장소 폴더를 지우거나 `git clean -x`를 실행하면 설정도 지워져요. 그때는 `./oracle.sh setup`으로 다시 설정하세요.
 - 개인 키와 Discord 웹훅 주소는 터미널에만 붙여 넣고 채팅·이슈에 올리지 마세요. 노출되면 콘솔에서 API 키를 삭제하고 웹훅을 다시 만드세요.
 
 ## 파일

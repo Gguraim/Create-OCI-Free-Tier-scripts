@@ -1,6 +1,7 @@
 # 비밀 정보/로그는 절대 올리지 않기
 .env
 oracle/
+.oracle/
 *.pem
 *.ppk
 *.key

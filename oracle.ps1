@@ -7,8 +7,10 @@ $OutputEncoding = [Text.Encoding]::UTF8
 $env:OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING = 'True'
 # Windows PowerShell 5.1은 TLS 1.2가 꺼져 있을 수 있어요 (Discord 웹훅에 필요)
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
-$Dir = Join-Path $HOME 'oracle'
-$EnvFile = Join-Path $Dir '.env'
+# .env는 스크립트 폴더에, OCI 인증 정보(config, oci.pem)는 .oracle\ 에 저장해요 (SSH 키만 ~\.ssh)
+$EnvFile = Join-Path $PSScriptRoot '.env'
+$Dir = Join-Path $PSScriptRoot '.oracle'
+$OldDir = Join-Path $HOME 'oracle'   # 이전 버전의 저장 위치
 $FREE_OC = 4; $FREE_MEM = 24; $FREE_BOOT = 200
 $script:C = @{}
 $script:MsgId = ''
@@ -38,6 +40,16 @@ function Load-Env {
     if ($l -match '^\s*([A-Za-z_][A-Za-z0-9_]*)="(.*)"\s*$') { $script:C[$Matches[1]] = $Matches[2] }
   }
   if ($script:C['OCI_CLI_CONFIG_FILE']) { $env:OCI_CLI_CONFIG_FILE = $script:C['OCI_CLI_CONFIG_FILE'] }
+  # 폴더를 옮겨도 동작하도록 config와 키 경로를 현재 폴더 기준으로 맞춰요
+  $conf = Join-Path $Dir 'config'; $pem = Join-Path $Dir 'oci.pem'
+  if (Test-Path $conf) {
+    $script:C['OCI_CLI_CONFIG_FILE'] = $conf; $env:OCI_CLI_CONFIG_FILE = $conf
+    if (Test-Path $pem) {
+      $want = 'key_file=' + ($pem -replace '\\', '/')
+      $lines = @(Get-Content -LiteralPath $conf -Encoding UTF8)
+      if ($lines -notcontains $want) { Save-Text $conf ((@($lines | ForEach-Object { if ($_ -match '^key_file=') { $want } else { $_ } }) -join "`n") + "`n") }
+    }
+  }
 }
 function Dpost([string]$text) {
   $hook = $script:C['HOOK']
@@ -185,10 +197,11 @@ function Run-Setup {
   if ($hook -and $hook -notlike 'https://*') { Write-Host " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $EnvFile 의 HOOK 에 넣을 수 있어요)"; $hook = '' }
   $envText = "CID=`"$ten`"`nAD=`"$ad`"`nSUBNET_ID=`"$sub`"`nSSH_KEY_FILE=`"$($priv + '.pub')`"`nHOOK=`"$hook`"`nOCI_CLI_CONFIG_FILE=`"$conf`"`n"
   Save-Text $EnvFile $envText; Lock-File $EnvFile
-  Write-Host ''; Write-Host "설정 완료! $Dir 폴더에 저장했어요:"
-  Write-Host ' ├ .env    (CID, 서브넷 등)'
-  Write-Host ' ├ config   (OCI 인증 정보)'
-  Write-Host ' └ oci.pem  (개인 키)'
+  Write-Host ''; Write-Host "설정 완료! $PSScriptRoot 에 저장했어요:"
+  Write-Host ' ├ .env          (CID, 서브넷, 웹훅 등)'
+  Write-Host ' └ .oracle\'
+  Write-Host '    ├ config     (OCI 인증 정보)'
+  Write-Host '    └ oci.pem    (개인 키)'
   Write-Host '이제 서버 사양을 고르세요.'
   return $true
 }
@@ -343,6 +356,19 @@ function Start-Background([string[]]$a, [string]$log) {
 }
 
 # ───────── 진입점 ─────────
+# 이전 버전은 홈 폴더(~\oracle)에 저장했어요. 여기에 설정이 없으면 복사해 와요
+# (옮기지 않고 복사: 업데이트 전에 시작한 백그라운드 작업이 예전 경로를 계속 쓸 수 있어요)
+if (-not (Test-Path $EnvFile) -and (Test-Path (Join-Path $OldDir '.env'))) {
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  foreach ($f in '.env', 'config', 'oci.pem') {
+    $src = Join-Path $OldDir $f
+    if (Test-Path $src) {
+      $dst = Join-Path $Dir $f; if ($f -eq '.env') { $dst = $EnvFile }
+      Copy-Item -LiteralPath $src -Destination $dst -Force; Lock-File $dst
+    }
+  }
+  Write-Host "이전 설정($OldDir)을 이 폴더로 복사했어요. 잘 동작하면 $OldDir 폴더는 지워도 돼요."
+}
 $cmd = ''; if ($args.Count -gt 0) { $cmd = [string]$args[0] }
 if ($cmd -eq 'setup') { if (-not (Run-Setup)) { exit 1 }; exit 0 }
 if (-not (Test-Path $EnvFile)) { if (-not (Run-Setup)) { exit 1 } }
@@ -369,7 +395,7 @@ if ($exist) {
   if ($coc -ge $FREE_OC -and $cmem -ge $FREE_MEM -and $b.Size -ge $FREE_BOOT) { Write-Host '이미 무료 한도 최대치예요.'; exit 0 }
   Write-Host "변경 예정: $FREE_OC OCPU / ${FREE_MEM}GB RAM / 부트 볼륨 ${FREE_BOOT}GB (재부팅돼요)"
   $g = Read-Host '최대치로 키울까요? [y/N]'
-  if ($g -eq 'y' -or $g -eq 'Y') { Start-Background @('__grow', $name) (Join-Path $HOME 'resize.log') } else { Write-Host '취소했어요. 다시 실행하면 같은 질문을 해요.' }
+  if ($g -eq 'y' -or $g -eq 'Y') { Start-Background @('__grow', $name) (Join-Path $PSScriptRoot 'resize.log') } else { Write-Host '취소했어요. 다시 실행하면 같은 질문을 해요.' }
   exit 0
 }
 
@@ -394,4 +420,4 @@ if (-not ($oc -ge $FREE_OC -and $mem -ge $FREE_MEM -and $boot -ge $FREE_BOOT)) {
   if ($gq -eq 'y' -or $gq -eq 'Y') { $grow = 'y' }
 }
 Write-Host "생성 설정: $name / $oc OCPU / ${mem}GB / 부트 ${boot}GB / 생성 후 최대치로 키우기: $grow"
-Start-Background @('__create', "$oc", "$mem", "$boot", $name, $grow) (Join-Path $HOME 'oracle.log')
+Start-Background @('__create', "$oc", "$mem", "$boot", $name, $grow) (Join-Path $PSScriptRoot 'oracle.log')
