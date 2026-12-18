@@ -170,7 +170,7 @@ function Run-Setup {
   Start-Sleep -Milliseconds 300; try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
   if ($key.Count -eq 0 -or $key[0] -notmatch 'BEGIN') { Write-Host '개인 키 형식이 아니에요 (-----BEGIN ... 으로 시작해야 해요)'; return $false }
   $pem = Join-Path $Dir 'oci.pem'; $conf = Join-Path $Dir 'config'
-  Save-Text $pem (($key -join "`n") + "`n"); Lock-File $pem
+  Save-Text $pem (($key -join "`n") + "`nOCI_API_KEY`n"); Lock-File $pem   # 오라클에서 받은 형식 그대로 끝에 라벨 줄을 둬요
   $keyPath = $pem -replace '\\', '/'
   Save-Text $conf ("[DEFAULT]`nuser=$usr`nfingerprint=$fp`ntenancy=$ten`nregion=$reg`nkey_file=$keyPath`n"); Lock-File $conf
   $env:OCI_CLI_CONFIG_FILE = $conf
@@ -455,6 +455,14 @@ if (-not $okey -or -not (Test-Path -LiteralPath $okey)) {
 if ((Select-String -LiteralPath $okey -Pattern 'ENCRYPTED' -Quiet) -and -not (Select-String -LiteralPath $ocfg -Pattern '^\s*pass_phrase' -Quiet)) {
   Write-Host "API 키 파일에 비밀번호가 걸려 있는데 config 에 pass_phrase 가 없어요: $okey"
   Write-Host '오라클 콘솔에서 받은 키(비밀번호 없음)로 .\oracle.ps1 setup 을 다시 해 주세요.'; exit 1
+}
+# oci 는 키 끝에 'OCI_API_KEY' 줄이 없으면 호출마다 경고를 띄워요.
+# 이 폴더(.oracle)의 키에는 그 줄을 한 번 붙이고, 다른 곳의 키는 건드리지 않고 경고만 꺼요
+if (-not (Select-String -LiteralPath $okey -Pattern '^OCI_API_KEY' -Quiet)) {
+  $ownPem = Join-Path $Dir 'oci.pem'
+  if ((Test-Path -LiteralPath $ownPem) -and (Resolve-Path -LiteralPath $okey).Path -eq (Resolve-Path -LiteralPath $ownPem).Path) {
+    $kt = [IO.File]::ReadAllText($okey); if (-not $kt.EndsWith("`n")) { $kt += "`n" }; Save-Text $okey ($kt + "OCI_API_KEY`n")
+  } else { $env:SUPPRESS_LABEL_WARNING = 'True' }
 }
 
 switch ($cmd) {

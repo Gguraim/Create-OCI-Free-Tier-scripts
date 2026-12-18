@@ -140,7 +140,7 @@ done
 # 오라클에서 받은 키 파일 끝의 'OCI_API_KEY' 같은 남은 줄이 다음 질문의 답으로 들어가지 않게 비워요
 if [ -t 0 ]; then while IFS= read -r -t 1 _; do :; done; fi
 printf '%s' "$KEY" | head -1 | grep -q 'BEGIN' || { echo "개인 키 형식이 아니에요 (-----BEGIN ... 으로 시작해야 해요)"; exit 1; }
-( umask 177; printf '%s' "$KEY" > "$D/oci.pem" )
+( umask 177; printf '%sOCI_API_KEY\n' "$KEY" > "$D/oci.pem" )   # 오라클에서 받은 형식 그대로 끝에 라벨 줄을 둬요
 chmod 600 "$D/oci.pem"
 printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n' "$USR" "$FP" "$TEN" "$REG" "$D/oci.pem" > "$D/config"
 chmod 600 "$D/config"
@@ -283,6 +283,15 @@ if grep -q 'ENCRYPTED' "$OKEY" && ! grep -q '^[[:space:]]*pass_phrase' "$OCFG"; 
   echo "API 키 파일에 비밀번호가 걸려 있는데 config 에 pass_phrase 가 없어요: $OKEY"
   echo "오라클 콘솔에서 받은 키(비밀번호 없음)로 ./oracle.sh setup 을 다시 해 주세요."
   exit 1
+fi
+# oci 는 키 끝에 'OCI_API_KEY' 줄이 없으면 호출마다 경고를 띄워요.
+# 이 폴더(.oracle)의 키에는 그 줄을 한 번 붙이고, 다른 곳의 키는 건드리지 않고 경고만 꺼요
+if ! grep -q '^OCI_API_KEY' "$OKEY"; then
+  if [ "$OKEY" = "$D/oci.pem" ]; then
+    { [ -n "$(tail -c1 "$OKEY")" ] && echo; echo "OCI_API_KEY"; } >> "$OKEY"
+  else
+    export SUPPRESS_LABEL_WARNING=True
+  fi
 fi
 
 dpost() {
