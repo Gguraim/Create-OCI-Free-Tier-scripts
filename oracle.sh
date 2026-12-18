@@ -310,15 +310,23 @@ except Exception: print("")')
 # Discord 상태 메시지 (메시지 한 개를 계속 고쳐요)
 #   서버: 이름 (사양) / 시도: N회 | 경과: 1h 12m / 마지막 결과: ... / 갱신: 12-16 15:58:55 KST
 #   결과가 여러 줄이면 "마지막 결과:" 다음 줄부터 "| 항목" 으로 한 줄씩 보여 줘요
+#   두 번째 인자(초)가 있으면 갱신 시각 옆에 "다음 시도: 1분 12초 뒤" 를 붙여요
 dstatus() {
-  local S EL R
+  local S EL R NX=""
   S=$(( $(date +%s) - T0 ))
   if [ "$S" -ge 3600 ]; then EL="$((S/3600))h $((S%3600/60))m"; else EL="$((S/60))m"; fi
   case "$1" in *$'\n'*) R=$'\n'"$1" ;; *) R=" $1" ;; esac
+  [ -n "${2:-}" ] && NX=" | 다음 시도: $(fmt_secs "$2") 뒤"
   dpost "서버: ${DS_TITLE}
 시도: ${N}회 | 경과: ${EL}
 마지막 결과:${R}
-갱신: $(TZ=KST-9 date '+%m-%d %H:%M:%S') KST"
+갱신: $(TZ=KST-9 date '+%m-%d %H:%M:%S') KST${NX}"
+}
+# 초를 "1분 12초" / "2분" / "45초" 로 바꿔요
+fmt_secs() {
+  if [ "$1" -lt 60 ]; then echo "${1}초"
+  elif [ $(( $1 % 60 )) -eq 0 ]; then echo "$(( $1 / 60 ))분"
+  else echo "$(( $1 / 60 ))분 $(( $1 % 60 ))초"; fi
 }
 # 접속 안내 (세 줄): | 상태 RUNNING / | 공인 IP x / | ssh -i oracle_pz ubuntu@x
 conn_info() {
@@ -365,9 +373,10 @@ while true; do
     fi
   fi
   S=$(( $(date +%s)-T0 ))
-  echo "  → $KR (다음 시도 약 ${WAIT}초 뒤)"
-  dstatus "$KR"
-  sleep $((WAIT + RANDOM % 15))
+  SL=$((WAIT + RANDOM % 15))
+  echo "  → $KR (다음 시도 $(fmt_secs "$SL") 뒤)"
+  dstatus "$KR" "$SL"
+  sleep "$SL"
 done
 echo "생성 요청 성공! 실행 상태를 기다려요..."
 dstatus "생성 요청 성공, 실행(RUNNING)을 기다리는 중"
@@ -412,9 +421,10 @@ while true; do
     if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dstatus "중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
   fi
   S=$(( $(date +%s)-T0 ))
-  echo "  → $KR (약 ${WAIT}초 뒤 재시도)"
-  dstatus "$KR"
-  sleep $((WAIT + RANDOM % 10))
+  SL=$((WAIT + RANDOM % 10))
+  echo "  → $KR (다음 시도 $(fmt_secs "$SL") 뒤)"
+  dstatus "$KR" "$SL"
+  sleep "$SL"
 done
 echo "변경 요청 성공! 적용을 기다려요..."
 dstatus "변경 요청 성공, 적용(재부팅)을 기다리는 중"

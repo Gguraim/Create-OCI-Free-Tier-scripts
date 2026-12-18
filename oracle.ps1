@@ -69,12 +69,19 @@ function Notify([string]$text) { $save = $script:MsgId; $script:MsgId = ''; Dpos
 # Discord 상태 메시지 (메시지 한 개를 계속 고쳐요)
 #   서버: 이름 (사양) / 시도: N회 | 경과: 1h 12m / 마지막 결과: ... / 갱신: 12-16 15:58:55 KST
 #   결과가 여러 줄이면 "마지막 결과:" 다음 줄부터 "| 항목" 으로 한 줄씩 보여 줘요
-function Dstatus([string]$title, [int]$n, [datetime]$t0, [string]$result) {
+#   $next(초)를 주면 갱신 시각 옆에 "다음 시도: 1분 12초 뒤" 를 붙여요
+function Format-Secs([int]$s) {
+  if ($s -lt 60) { return "${s}초" }
+  if ($s % 60 -eq 0) { return "$([math]::Floor($s / 60))분" }
+  return "$([math]::Floor($s / 60))분 $($s % 60)초"
+}
+function Dstatus([string]$title, [int]$n, [datetime]$t0, [string]$result, [int]$next = -1) {
   $el = (Get-Date) - $t0
   if ($el.TotalHours -ge 1) { $els = '{0}h {1}m' -f [int][math]::Floor($el.TotalHours), $el.Minutes } else { $els = '{0}m' -f [int][math]::Floor($el.TotalMinutes) }
   if ($result.Contains("`n")) { $r = "`n" + $result } else { $r = ' ' + $result }
   $kst = [DateTime]::UtcNow.AddHours(9).ToString('MM-dd HH:mm:ss')
-  Dpost ("서버: {0}`n시도: {1}회 | 경과: {2}`n마지막 결과:{3}`n갱신: {4} KST" -f $title, $n, $els, $r, $kst)
+  $nx = ''; if ($next -ge 0) { $nx = " | 다음 시도: $(Format-Secs $next) 뒤" }
+  Dpost ("서버: {0}`n시도: {1}회 | 경과: {2}`n마지막 결과:{3}`n갱신: {4} KST{5}" -f $title, $n, $els, $r, $kst, $nx)
 }
 # 접속 안내 (세 줄): | 상태 RUNNING / | 공인 IP x / | ssh -i oracle_pz ubuntu@x
 function Conn-Info([string]$st, [string]$ip) {
@@ -343,9 +350,10 @@ function Do-Resize([int]$oc, [int]$mem, [string]$name) {
       $kr = "알 수 없는 오류 $unk/5: $msg"
       if ($unk -ge 5) { Write-Host $o; Dstatus $title $n $t0 '중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요'; return $false }
     }
-    Write-Host "  → $kr (약 ${wait}초 뒤 재시도)"
-    Dstatus $title $n $t0 $kr
-    Start-Sleep -Seconds ($wait + (Get-Random -Maximum 10))
+    $sl = $wait + (Get-Random -Maximum 10)
+    Write-Host "  → $kr (다음 시도 $(Format-Secs $sl) 뒤)"
+    Dstatus $title $n $t0 $kr $sl
+    Start-Sleep -Seconds $sl
   }
   Write-Host '변경 요청 성공! 적용을 기다려요...'
   Dstatus $title $n $t0 '변경 요청 성공, 적용(재부팅)을 기다리는 중'
@@ -397,9 +405,10 @@ function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
         if ($unk -ge 5) { Write-Host $o; Dstatus $title $n $t0 '중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요'; return $false }
       }
     }
-    Write-Host "  → $kr (다음 시도 약 ${wait}초 뒤)"
-    Dstatus $title $n $t0 $kr
-    Start-Sleep -Seconds ($wait + (Get-Random -Maximum 15))
+    $sl = $wait + (Get-Random -Maximum 15)
+    Write-Host "  → $kr (다음 시도 $(Format-Secs $sl) 뒤)"
+    Dstatus $title $n $t0 $kr $sl
+    Start-Sleep -Seconds $sl
   }
   Write-Host '생성 요청 성공! 실행 상태를 기다려요...'
   Dstatus $title $n $t0 '생성 요청 성공, 실행(RUNNING)을 기다리는 중'
