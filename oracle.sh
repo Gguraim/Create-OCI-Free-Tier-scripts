@@ -10,6 +10,11 @@ ENV_FILE="$BASE/.env"
 D="$BASE/.oracle"
 OLD_D="$HOME/oracle"   # 이전 버전의 저장 위치
 FREE_OC=4; FREE_MEM=24
+# oci 오류 출력(JSON 여러 줄)에서 사람이 읽을 한 줄을 골라요: "message" 줄, 없으면 마지막 줄
+oci_err_line() {
+  local m; m=$(grep -m1 '"message"' "$1"); [ -z "$m" ] && m=$(grep -v '^[[:space:]]*$' "$1" | tail -1)
+  printf '%s' "$m" | sed 's/^[[:space:]]*//' | cut -c1-300
+}
 # A1 인스턴스를 조회해서 고르게 해요. 고른 값은 PICK_ID / PICK_NAME / PICK_AD 에 넣어요
 # 반환: 0=골랐음, 2=고를 수 있는 A1 인스턴스가 없음, 1=조회 실패
 pick_instance() {
@@ -17,7 +22,7 @@ pick_instance() {
   P_IDS=(); P_NAMES=(); P_ADS=(); P_INFO=()
   echo "인스턴스를 조회하는 중..."
   if ! J=$(oci compute instance list --compartment-id "$1" --all 2>"$D/.pick.err"); then
-    echo "인스턴스 조회에 실패했어요:"; tail -5 "$D/.pick.err"; rm -f "$D/.pick.err"; return 1
+    echo "인스턴스 조회에 실패했어요: $(oci_err_line "$D/.pick.err")"; rm -f "$D/.pick.err"; return 1
   fi
   rm -f "$D/.pick.err"
   ROWS=$(printf '%s' "$J" | python3 -c '
@@ -448,7 +453,12 @@ OCPUS="${1:-}"; MEM_GB="${2:-}"; BOOT_GB="${3:-}"; NAME="${4:-}"; GROW="${5:-}"
 DEF_NAME="${INSTANCE_NAME:-}"   # 마지막으로 쓴 이름(또는 3번에서 고른 인스턴스)이 기본값이에요
 if [ -z "$DEF_NAME" ] && [ -z "$NAME" ]; then
   # 저장된 이름이 없으면 계정의 A1 서버를 찾아서, 하나뿐이면 그 이름을 기본값으로 써요
-  A1N=$(oci compute instance list --compartment-id "$CID" --all 2>/dev/null | python3 -c '
+  echo "계정의 A1 서버를 찾는 중이에요... (oci 응답에 10~30초쯤 걸릴 수 있어요)"
+  # 입력은 /dev/null 로 막아서 oci 가 안 보이는 질문을 띄우고 멈추는 일을 막고, 최대 60초만 기다려요
+  TO=""; timeout --foreground 1 true 2>/dev/null && TO="timeout --foreground 60"
+  ERRF=$(mktemp "${TMPDIR:-/tmp}/oracle.XXXXXX"); A1N=""
+  if J=$($TO oci compute instance list --compartment-id "$CID" --all </dev/null 2>"$ERRF"); then
+    A1N=$(printf '%s' "$J" | python3 -c '
 import json, sys
 try:
     items = json.loads(sys.stdin.read()).get("data") or []
@@ -458,6 +468,12 @@ for i in items:
     if isinstance(i, dict) and i.get("shape") == "VM.Standard.A1.Flex" and i.get("lifecycle-state") not in ("TERMINATED", "TERMINATING"):
         print(i.get("display-name") or "")
 ')
+  elif [ $? -eq 124 ]; then
+    echo "oci 응답이 60초 넘게 없어서 건너뛰어요."
+  else
+    echo "서버 목록을 못 가져와서 건너뛰어요: $(oci_err_line "$ERRF")"
+  fi
+  rm -f "$ERRF"
   N_A1=$(printf '%s' "$A1N" | grep -c .)
   if [ "$N_A1" -eq 1 ]; then
     DEF_NAME="$A1N"; echo "계정에서 A1 서버를 찾았어요: $DEF_NAME"

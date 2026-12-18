@@ -451,7 +451,13 @@ $defName = [string]$script:C['INSTANCE_NAME']   # 마지막으로 쓴 이름(또
 $name = ''; if ($args.Count -ge 4) { $name = [string]$args[3] }
 if (-not $defName -and -not $name) {
   # 저장된 이름이 없으면 계정의 A1 서버를 찾아서, 하나뿐이면 그 이름을 기본값으로 써요
+  Write-Host '계정의 A1 서버를 찾는 중이에요... (oci 응답에 10~30초쯤 걸릴 수 있어요)'
   $r = Invoke-Oci @('compute', 'instance', 'list', '--compartment-id', $script:C['CID'], '--all'); $j = ParseJson $r.Out
+  if ($r.Code -ne 0) {
+    $lines = @($r.Out -split "`n" | Where-Object { $_.Trim() }); $msg = @($lines | Where-Object { $_ -match '"message"' })
+    if ($msg.Count -eq 0) { $msg = @($lines | Select-Object -Last 1) }
+    Write-Host "서버 목록을 못 가져와서 건너뛰어요: $(([string]$msg[0]).Trim())"
+  }
   $a1 = @(); if ($r.Code -eq 0 -and $j -and $j.data) { $a1 = @($j.data | Where-Object { $_.shape -eq 'VM.Standard.A1.Flex' -and $_.'lifecycle-state' -ne 'TERMINATED' -and $_.'lifecycle-state' -ne 'TERMINATING' }) }
   if ($a1.Count -eq 1) { $defName = [string]$a1[0].'display-name'; Write-Host "계정에서 A1 서버를 찾았어요: $defName" }
   elseif ($a1.Count -gt 1) { Write-Host ("계정에 A1 서버가 {0}개 있어요: {1} (.\oracle.ps1 setup 에서 3번으로 고를 수 있어요)" -f $a1.Count, (($a1 | ForEach-Object { $_.'display-name' }) -join ', ')) }
