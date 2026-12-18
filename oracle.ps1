@@ -5,6 +5,8 @@
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $OutputEncoding = [Text.Encoding]::UTF8
 $env:OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING = 'True'
+# Windows PowerShell 5.1은 TLS 1.2가 꺼져 있을 수 있어요 (Discord 웹훅에 필요)
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 $Dir = Join-Path $HOME 'oracle'
 $EnvFile = Join-Path $Dir '.env'
 $FREE_OC = 4; $FREE_MEM = 24; $FREE_BOOT = 200
@@ -28,6 +30,7 @@ function Json-Arg($obj) {
   Save-Text $p (ConvertTo-Json -InputObject $obj -Compress -Depth 8)
   return 'file://' + ($p -replace '\\', '/')
 }
+function Remove-JsonArg([string]$a) { if ($a) { Remove-Item -LiteralPath ($a -replace '^file://', '') -Force -ErrorAction SilentlyContinue } }
 function Load-Env {
   $script:C = @{}
   if (-not (Test-Path $EnvFile)) { return }
@@ -101,6 +104,8 @@ function Run-Setup {
     $key.Add($l)
     if ($l -match '^-----END .*PRIVATE KEY-----') { break }
   }
+  # 오라클에서 받은 키 파일 끝의 'OCI_API_KEY' 같은 남은 줄이 다음 질문의 답으로 들어가지 않게 비워요
+  Start-Sleep -Milliseconds 300; try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
   if ($key.Count -eq 0 -or $key[0] -notmatch 'BEGIN') { Write-Host '개인 키 형식이 아니에요 (-----BEGIN ... 으로 시작해야 해요)'; return $false }
   $pem = Join-Path $Dir 'oci.pem'; $conf = Join-Path $Dir 'config'
   Save-Text $pem (($key -join "`n") + "`n"); Lock-File $pem
@@ -115,6 +120,7 @@ function Run-Setup {
     Write-Host (($r.Out -split "`n" | Select-Object -Last 5) -join "`n"); return $false
   }
   $ads = @($j.data | ForEach-Object { $_.name })
+  if ($ads.Count -eq 0 -or -not $ads[0]) { Write-Host '가용 영역 목록을 읽지 못했어요.'; return $false }
   $ad = $ads[0]
   if ($ads.Count -gt 1) {
     Write-Host '가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:'
@@ -125,7 +131,12 @@ function Run-Setup {
   Write-Host " ✔ 가용 영역: $ad"
   $sshDir = Join-Path $HOME '.ssh'; New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
   $priv = Join-Path $sshDir 'oracle_pz'
-  if (-not (Test-Path $priv)) { & ssh-keygen -q -t rsa -b 4096 -N '""' -f $priv -C oracle }
+  if (-not (Test-Path $priv)) {
+    # 빈 암호: PowerShell 5.1은 '""'로 넘겨야 하고, 7.3+는 ''를 그대로 넘겨야 해요 ('""'를 넘기면 암호가 "" 두 글자가 돼요)
+    $emptyPass = '""'
+    if ((Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) -and $PSNativeCommandArgumentPassing -ne 'Legacy') { $emptyPass = '' }
+    & ssh-keygen -q -t rsa -b 4096 -N $emptyPass -f $priv -C oracle | Out-Null
+  }
   if (-not (Test-Path ($priv + '.pub'))) { Write-Host 'SSH 키 생성에 실패했어요. Windows의 "선택적 기능"에서 OpenSSH 클라이언트를 설치해 주세요.'; return $false }
   Write-Host " ✔ 서버 접속용 SSH 키: $priv"
   Write-Host ''; Write-Host '서버가 들어갈 네트워크(서브넷)를 찾는 중...'
@@ -139,20 +150,30 @@ function Run-Setup {
   else {
     Write-Host '네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)'
     $pr = Read-Host '서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기)'
+    $pr = ([string]$pr -replace '^OCI_API_KEY', '' -replace '\s', '')
     $r = Invoke-Oci @('network', 'vcn', 'create', '--compartment-id', $ten, '--cidr-block', '10.0.0.0/16', '--display-name', 'oracle-vcn', '--wait-for-state', 'AVAILABLE')
     $vcn = (ParseJson $r.Out).data; if (-not $vcn) { Write-Host $r.Out; return $false }
     $r = Invoke-Oci @('network', 'internet-gateway', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--is-enabled', 'true', '--display-name', 'oracle-igw', '--wait-for-state', 'AVAILABLE')
     $igw = (ParseJson $r.Out).data; if (-not $igw) { Write-Host $r.Out; return $false }
     $route = Json-Arg (@(, @{ destination = '0.0.0.0/0'; destinationType = 'CIDR_BLOCK'; networkEntityId = $igw.id }))
     $r = Invoke-Oci @('network', 'route-table', 'update', '--rt-id', $vcn.'default-route-table-id', '--route-rules', $route, '--force', '--wait-for-state', 'AVAILABLE')
+    Remove-JsonArg $route
     if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
-    $rules = @(@{ source = '0.0.0.0/0'; protocol = '6'; isStateless = $false; tcpOptions = @{ destinationPortRange = @{ min = 22; max = 22 } } })
-    if ($pr -match '^(\d+)(-(\d+))?$') {
+    # SSH(22) + OCI 기본 보안 목록에 있던 ICMP 규칙(경로 MTU 탐색용)을 함께 유지해요
+    $rules = @(
+      @{ source = '0.0.0.0/0'; protocol = '6'; isStateless = $false; tcpOptions = @{ destinationPortRange = @{ min = 22; max = 22 } } },
+      @{ source = '0.0.0.0/0'; protocol = '1'; isStateless = $false; icmpOptions = @{ type = 3; code = 4 } },
+      @{ source = '10.0.0.0/16'; protocol = '1'; isStateless = $false; icmpOptions = @{ type = 3 } }
+    )
+    if ($pr -match '^(\d{1,5})(-(\d{1,5}))?$') {
       $p1 = [int]$Matches[1]; $p2 = $p1; if ($Matches[3]) { $p2 = [int]$Matches[3] }
-      $rules += @{ source = '0.0.0.0/0'; protocol = '17'; isStateless = $false; udpOptions = @{ destinationPortRange = @{ min = $p1; max = $p2 } } }
-    }
+      if ($p1 -ge 1 -and $p1 -le $p2 -and $p2 -le 65535) {
+        $rules += @{ source = '0.0.0.0/0'; protocol = '17'; isStateless = $false; udpOptions = @{ destinationPortRange = @{ min = $p1; max = $p2 } } }
+      } else { Write-Host " ! UDP 포트 범위가 올바르지 않아 건너뛰어요: $pr" }
+    } elseif ($pr) { Write-Host " ! UDP 포트 형식이 올바르지 않아 건너뛰어요: $pr" }
     $ing = Json-Arg $rules
     $r = Invoke-Oci @('network', 'security-list', 'update', '--security-list-id', $vcn.'default-security-list-id', '--ingress-security-rules', $ing, '--force', '--wait-for-state', 'AVAILABLE')
+    Remove-JsonArg $ing
     if ($r.Code -ne 0) { Write-Host $r.Out; return $false }
     $r = Invoke-Oci @('network', 'subnet', 'create', '--compartment-id', $ten, '--vcn-id', $vcn.id, '--cidr-block', '10.0.0.0/24', '--display-name', 'oracle-public', '--wait-for-state', 'AVAILABLE')
     $s = (ParseJson $r.Out).data; if (-not $s) { Write-Host $r.Out; return $false }
@@ -160,6 +181,8 @@ function Run-Setup {
     Write-Host ' ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)'
   }
   Write-Host ''; $hook = Read-Host 'Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기)'
+  $hook = ([string]$hook -replace '^OCI_API_KEY', '' -replace '\s', '')
+  if ($hook -and $hook -notlike 'https://*') { Write-Host " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $EnvFile 의 HOOK 에 넣을 수 있어요)"; $hook = '' }
   $envText = "CID=`"$ten`"`nAD=`"$ad`"`nSUBNET_ID=`"$sub`"`nSSH_KEY_FILE=`"$($priv + '.pub')`"`nHOOK=`"$hook`"`nOCI_CLI_CONFIG_FILE=`"$conf`"`n"
   Save-Text $EnvFile $envText; Lock-File $EnvFile
   Write-Host ''; Write-Host "설정 완료! $Dir 폴더에 저장했어요:"
@@ -211,6 +234,7 @@ function Do-Resize([int]$oc, [int]$mem, [string]$name) {
     $n++; Write-Host ("[{0}] 사양 변경 시도 {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $n)
     $sc = Json-Arg @{ ocpus = $oc; memoryInGBs = $mem }
     $r = Invoke-Oci @('compute', 'instance', 'update', '--instance-id', $iid, '--shape-config', $sc, '--force')
+    Remove-JsonArg $sc
     $o = $r.Out
     if ($o -match '"lifecycle-state":') { break }
     elseif ($o -match '"status":\s*429|TooManyRequests') { $wait = [Math]::Min($wait * 2, 120); $unk = 0; $kr = '요청이 너무 많아요(429)' }
@@ -255,15 +279,22 @@ function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
     Write-Host ("[{0}] 시도 {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $n)
     $sc = Json-Arg @{ ocpus = $oc; memoryInGBs = $mem }
     $r = Invoke-Oci @('compute', 'instance', 'launch', '--availability-domain', $script:C['AD'], '--compartment-id', $script:C['CID'], '--shape', 'VM.Standard.A1.Flex', '--shape-config', $sc, '--display-name', $name, '--image-id', $img, '--subnet-id', $script:C['SUBNET_ID'], '--assign-public-ip', 'true', '--boot-volume-size-in-gbs', "$boot", '--ssh-authorized-keys-file', $script:C['SSH_KEY_FILE'])
+    Remove-JsonArg $sc
     $o = $r.Out
     if ($o -match '"lifecycle-state":') { $iid = ([regex]::Match($o, 'ocid1\.instance[^"]*')).Value; break }
     elseif ($o -match '"status":\s*429|TooManyRequests') { $wait = [Math]::Min($wait + 30, 300); $unk = 0; $kr = '요청이 너무 많아요(429), 간격을 늘려요' }
     elseif ($o -match 'Out of host capacity') { $wait = [Math]::Max($wait - 10, $base); $unk = 0; $kr = '서버 자리가 없어요(Out of host capacity), 계속 재시도해요' }
     elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과로 중단: $o"; Dpost "⛔ ${name} 생성 중단: 무료 한도 초과(LimitExceeded)"; return $false }
     else {
-      $unk++; $msg = ([regex]::Match($o, '"message":[^\n]*')).Value; if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) }
-      $kr = "알 수 없는 오류 $unk/5: $msg"
-      if ($unk -ge 5) { Write-Host $o; Dpost "⛔ ${name} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; return $false }
+      # 응답이 오류여도(타임아웃 등) 실제로는 만들어졌을 수 있어요. 중복 생성을 막기 위해 먼저 확인해요
+      $found = Find-Instance $name
+      if ($found) { $iid = $found; Write-Host '  → 응답은 오류였지만 인스턴스가 이미 만들어졌어요. 그대로 진행해요'; break }
+      if ($o -match 'RequestException|ConnectTimeout|ConnectionError|timed out|Max retries') { $unk = 0; $kr = '네트워크 연결 문제, 계속 재시도해요' }
+      else {
+        $unk++; $msg = ([regex]::Match($o, '"message":[^\n]*')).Value; if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) }
+        $kr = "알 수 없는 오류 $unk/5: $msg"
+        if ($unk -ge 5) { Write-Host $o; Dpost "⛔ ${name} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; return $false }
+      }
     }
     $el = (Get-Date) - $t0
     Write-Host "  → $kr (다음 시도 약 ${wait}초 뒤)"
@@ -303,10 +334,10 @@ function Grow-Max([string]$name) {
 
 function Start-Background([string[]]$a, [string]$log) {
   $exe = (Get-Process -Id $PID).Path
-  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"')) + $a
+  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"')) + @($a | ForEach-Object { '"' + $_ + '"' })
   $p = Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError ($log + '.err')
   Write-Host "백그라운드에서 시작했어요 (PID $($p.Id))"
-  Write-Host "로그 확인: Get-Content `"$log`" -Wait -Tail 20"
+  Write-Host "로그 확인: Get-Content `"$log`" -Encoding UTF8 -Wait -Tail 20"
   Write-Host "중단: Stop-Process -Id $($p.Id)"
   Write-Host '※ PC가 절전/종료되면 멈춰요. 완료될 때까지 켜 두세요.'
 }
@@ -351,10 +382,11 @@ Write-Host '──────────────────────�
 $o1 = Read-Host "OCPU 개수 (최대 $FREE_OC, 추천 2, Enter=2)"; if (-not $o1) { $o1 = '2' }
 $m1 = Read-Host "RAM GB (최대 $FREE_MEM, 추천 12, Enter=12)"; if (-not $m1) { $m1 = '12' }
 $b1 = Read-Host "부트 볼륨 GB (50~$FREE_BOOT, 추천 50 또는 100, Enter=100)"; if (-not $b1) { $b1 = '100' }
-foreach ($v in $o1, $m1, $b1) { if ($v -notmatch '^\d+$') { Write-Host "숫자여야 해요: $v"; exit 1 } }
+foreach ($v in $o1, $m1, $b1) { if ($v -notmatch '^\d{1,5}$') { Write-Host "숫자여야 해요: $v"; exit 1 } }
 $oc = [int]$o1; $mem = [int]$m1; $boot = [int]$b1
 if ($oc -lt 1 -or $oc -gt $FREE_OC) { Write-Host "OCPU는 1~$FREE_OC 사이여야 해요 (무료 한도)"; exit 1 }
 if ($mem -lt 1 -or $mem -gt $FREE_MEM) { Write-Host "RAM은 1~${FREE_MEM}GB 사이여야 해요 (무료 한도)"; exit 1 }
+if ($mem -lt $oc) { Write-Host "RAM은 OCPU 1개당 최소 1GB가 필요해요 (OCPU ${oc}개 → RAM ${oc}GB 이상)"; exit 1 }
 if ($boot -lt 50 -or $boot -gt $FREE_BOOT) { Write-Host "부트 볼륨은 50~${FREE_BOOT}GB 사이여야 해요 (무료 한도)"; exit 1 }
 $grow = 'n'
 if (-not ($oc -ge $FREE_OC -and $mem -ge $FREE_MEM -and $boot -ge $FREE_BOOT)) {

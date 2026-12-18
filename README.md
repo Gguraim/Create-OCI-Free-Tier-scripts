@@ -23,8 +23,8 @@ Oracle Cloud **Always Free**의 ARM 서버(`VM.Standard.A1.Flex`)를 질문에 �
 ### Linux / macOS
 
 ```bash
-git clone <이 저장소 주소>
-cd <폴더>
+git clone https://github.com/Gguraim/Create-OCI-Free-Tier-scripts.git
+cd Create-OCI-Free-Tier-scripts
 chmod +x oracle.sh
 ./oracle.sh
 ```
@@ -36,14 +36,15 @@ chmod +x oracle.sh
 ### Windows (PowerShell)
 
 ```powershell
-git clone <이 저장소 주소>
-cd <폴더>
+git clone https://github.com/Gguraim/Create-OCI-Free-Tier-scripts.git
+cd Create-OCI-Free-Tier-scripts
 powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 ```
 
 - **Windows Terminal + PowerShell 5.1 이상**을 권장해요. SSH 키 생성에 Windows 기본 OpenSSH 클라이언트가 필요해요.
 - 백그라운드로 도는 동안 PC를 켜 두세요(절전/종료되면 멈춰요).
-- 로그 보기: `Get-Content $HOME\oracle.log -Wait -Tail 20`
+- 로그 보기: `Get-Content $HOME\oracle.log -Encoding UTF8 -Wait -Tail 20` (`-Encoding UTF8`이 없으면 한글이 깨져요)
+- 중단: 실행할 때 화면에 나온 `Stop-Process -Id <PID>` 명령을 쓰세요.
 - ⚠️ Windows 버전은 아직 실제 환경에서 충분히 테스트되지 않았어요. 문제가 생기면 이슈로 알려 주세요.
 - WSL을 쓰면 Linux용 `oracle.sh`를 그대로 쓸 수 있어요.
 
@@ -62,8 +63,22 @@ powershell -ExecutionPolicy Bypass -File .\oracle.ps1
 - **부트 볼륨은 OCI 쪽만 늘어나요.** 확장 후 서버 안에서 `growpart`, `resize2fs`를 직접 실행해야 실제 용량이 커져요(실행할 명령은 로그와 Discord에 나와요).
 - 사양을 바꾸면 서버가 **재부팅**돼요.
 - 부트 볼륨은 **줄일 수 없어요**. 무료 한도(200GB)는 부트 볼륨만으로 모두 찰 수 있어요.
+- **무료 200GB는 계정 전체 합계예요.** 다른 서버(예: AMD 마이크로 인스턴스)의 부트 볼륨이나 블록 볼륨이 이미 있으면, 이 서버를 200GB로 키울 때 한도를 넘어 과금될 수 있어요. 키우기 전에 콘솔의 **스토리지 → 블록 볼륨 / 부트 볼륨**에서 사용량을 확인하세요.
+- 사양 입력 시 RAM은 OCPU 1개당 최소 1GB가 필요해요(예: 4 OCPU면 RAM 4GB 이상).
 - 한도를 넘으면 과금될 수 있어요(특히 유료 전환한 계정). 사용량은 직접 확인하세요.
 - **오라클 콘솔의 "부트 볼륨 바꾸기"에서 기존 볼륨을 삭제하면 데이터가 사라져요.** 이 스크립트는 그 기능을 쓰지 않아요.
+
+## 포트 열기 (게임 서버 등)
+
+마법사에서 UDP 포트를 입력하면 오라클 **보안 목록**(클라우드 방화벽)에는 열려요. 하지만 오라클의 Ubuntu 이미지는 서버 **안쪽 방화벽(iptables)** 이 SSH(22) 말고는 모두 막고 있어서, 서버에 접속한 뒤 아래도 실행해야 실제로 접속돼요.
+
+```bash
+# 예: UDP 16261~16262 열기 (TCP는 -p tcp)
+sudo iptables -I INPUT -p udp --dport 16261:16262 -j ACCEPT
+sudo netfilter-persistent save   # 재부팅 후에도 유지
+```
+
+이미 있던 서브넷을 쓴 경우(마법사가 네트워크를 새로 만들지 않은 경우)에는 콘솔의 **네트워킹 → 가상 클라우드 네트워크 → 보안 목록**에서 수신 규칙도 직접 추가해야 해요.
 
 ## 보안
 

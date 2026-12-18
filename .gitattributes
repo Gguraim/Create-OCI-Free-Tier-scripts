@@ -1,0 +1,5 @@
+# Windows에서 클론해도(core.autocrlf=true) 셸 스크립트가 CRLF로 바뀌어 깨지지 않게 고정
+*.sh   text eol=lf
+*.md   text eol=lf
+# oracle.ps1은 UTF-8(BOM) + CRLF 그대로 유지 (줄바꿈 변환 안 함)
+*.ps1  -text

@@ -60,6 +60,8 @@ while IFS= read -r L; do
   KEY+="$L"$'\n'
   case "$L" in -----END*PRIVATE\ KEY-----*) break;; esac
 done
+# 오라클에서 받은 키 파일 끝의 'OCI_API_KEY' 같은 남은 줄이 다음 질문의 답으로 들어가지 않게 비워요
+if [ -t 0 ]; then while IFS= read -r -t 1 _; do :; done; fi
 printf '%s' "$KEY" | head -1 | grep -q 'BEGIN' || { echo "개인 키 형식이 아니에요 (-----BEGIN ... 으로 시작해야 해요)"; exit 1; }
 ( umask 177; printf '%s' "$KEY" > "$D/oci.pem" )
 chmod 600 "$D/oci.pem"
@@ -67,11 +69,14 @@ printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=%s\nkey_file=%s\n
 chmod 600 "$D/config"
 export OCI_CLI_CONFIG_FILE="$D/config"
 echo " ✔ 키 저장 완료. 인증 확인 중..."
-if ! ADJ=$(oci iam availability-domain list --compartment-id "$TEN" --query 'data[].name' 2>&1); then
-  echo "인증에 실패했어요. 구성/키가 같은 API 키의 것인지 확인해 주세요:"; echo "$ADJ" | tail -5; exit 1
+ERRF="$D/.setup.err"
+if ! ADJ=$(oci iam availability-domain list --compartment-id "$TEN" --query 'data[].name' 2>"$ERRF"); then
+  echo "인증에 실패했어요. 구성/키가 같은 API 키의 것인지 확인해 주세요:"; tail -5 "$ERRF"; rm -f "$ERRF"; exit 1
 fi
+rm -f "$ERRF"
 ADS=()
 while IFS= read -r L; do [ -n "$L" ] && ADS+=("$L"); done < <(printf '%s' "$ADJ" | python3 -c 'import json,sys;print("\n".join(json.load(sys.stdin)))')
+[ "${#ADS[@]}" -gt 0 ] || { echo "가용 영역 목록을 읽지 못했어요. oci 출력: $(printf '%s' "$ADJ" | head -3)"; exit 1; }
 AD="${ADS[0]}"
 if [ "${#ADS[@]}" -gt 1 ]; then
   echo "가용 영역(서버가 놓일 데이터센터 구역)을 고르세요:"
@@ -85,23 +90,33 @@ mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
 [ -f "$HOME/.ssh/oracle_pz.pub" ] || ssh-keygen -y -f "$HOME/.ssh/oracle_pz" > "$HOME/.ssh/oracle_pz.pub"
 echo " ✔ 서버 접속용 SSH 키: ~/.ssh/oracle_pz"
 echo; echo "서버가 들어갈 네트워크(서브넷)를 찾는 중..."
-SUBNET=$(oci network subnet list --compartment-id "$TEN" --query 'data[?"lifecycle-state"==`AVAILABLE` && "prohibit-public-ip-on-vnic"==`false`].id | [0]' --raw-output 2>/dev/null)
+SUBNET=$(oci network subnet list --compartment-id "$TEN" --all --query 'data[?"lifecycle-state"==`AVAILABLE` && "prohibit-public-ip-on-vnic"==`false`].id | [0]' --raw-output 2>/dev/null)
 [ "$SUBNET" = "null" ] && SUBNET=""
 if [ -n "$SUBNET" ]; then
   echo " ✔ 기존 공용 서브넷을 사용해요"
 else
   echo "네트워크가 없어서 새로 만들어요 (인터넷 연결 포함)"
   read -r -p "서버에서 추가로 열 UDP 포트 (예: 16261-16262, Enter=건너뛰기): " PR
+  PR="${PR#OCI_API_KEY}"; PR="${PR//[[:space:]]/}"
   VCN=$(oci network vcn create --compartment-id "$TEN" --cidr-block 10.0.0.0/16 --display-name oracle-vcn --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
   IGW=$(oci network internet-gateway create --compartment-id "$TEN" --vcn-id "$VCN" --is-enabled true --display-name oracle-igw --wait-for-state AVAILABLE --query 'data.id' --raw-output) || exit 1
   RT=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-route-table-id"' --raw-output)
   SL=$(oci network vcn get --vcn-id "$VCN" --query 'data."default-security-list-id"' --raw-output)
   oci network route-table update --rt-id "$RT" --force --wait-for-state AVAILABLE \
     --route-rules '[{"destination":"0.0.0.0/0","destinationType":"CIDR_BLOCK","networkEntityId":"'"$IGW"'"}]' > /dev/null || exit 1
+  # SSH(22) + OCI 기본 보안 목록에 있던 ICMP 규칙(경로 MTU 탐색용)을 함께 유지해요
   RULES='[{"source":"0.0.0.0/0","protocol":"6","isStateless":false,"tcpOptions":{"destinationPortRange":{"min":22,"max":22}}}'
+  RULES+=',{"source":"0.0.0.0/0","protocol":"1","isStateless":false,"icmpOptions":{"type":3,"code":4}}'
+  RULES+=',{"source":"10.0.0.0/16","protocol":"1","isStateless":false,"icmpOptions":{"type":3}}'
   if [[ "$PR" =~ ^([0-9]+)(-([0-9]+))?$ ]]; then
-    P1="${BASH_REMATCH[1]}"; P2="${BASH_REMATCH[3]:-$P1}"
-    RULES+=',{"source":"0.0.0.0/0","protocol":"17","isStateless":false,"udpOptions":{"destinationPortRange":{"min":'"$P1"',"max":'"$P2"'}}}'
+    P1=$((10#${BASH_REMATCH[1]})); P2=$((10#${BASH_REMATCH[3]:-$P1}))
+    if [ "$P1" -ge 1 ] && [ "$P1" -le "$P2" ] && [ "$P2" -le 65535 ]; then
+      RULES+=',{"source":"0.0.0.0/0","protocol":"17","isStateless":false,"udpOptions":{"destinationPortRange":{"min":'"$P1"',"max":'"$P2"'}}}'
+    else
+      echo " ! UDP 포트 범위가 올바르지 않아 건너뛰어요: $PR"
+    fi
+  elif [ -n "$PR" ]; then
+    echo " ! UDP 포트 형식이 올바르지 않아 건너뛰어요: $PR"
   fi
   RULES+=']'
   oci network security-list update --security-list-id "$SL" --force --wait-for-state AVAILABLE --ingress-security-rules "$RULES" > /dev/null || exit 1
@@ -109,6 +124,11 @@ else
   echo " ✔ 네트워크 생성 완료 (SSH 22번 포트 열림)"
 fi
 echo; read -r -p "Discord 알림을 받을 웹훅 주소 (Enter=건너뛰기): " HOOK
+HOOK="${HOOK#OCI_API_KEY}"; HOOK="${HOOK//[[:space:]]/}"
+case "$HOOK" in
+  ""|https://*) ;;
+  *) echo " ! 웹훅 주소는 https:// 로 시작해야 해요. 알림 없이 진행해요 (나중에 $ENVF 의 HOOK 에 넣을 수 있어요)"; HOOK="" ;;
+esac
 cat > "$ENVF" <<ENV
 CID="$TEN"
 AD="$AD"
@@ -175,8 +195,15 @@ while true; do
   elif echo "$RES" | grep -qi "LimitExceeded"; then
     echo "한도 초과로 중단: $RES"; dpost "⛔ ${NAME} 생성 중단: 무료 한도 초과(LimitExceeded)"; exit 1
   else
-    UNK=$((UNK+1)); KR="알 수 없는 오류 ${UNK}/5: $(echo "$RES" | grep '"message":' | head -1 | cut -c1-120)"
-    if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dpost "⛔ ${NAME} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
+    # 응답이 오류여도(타임아웃 등) 실제로는 만들어졌을 수 있어요. 중복 생성을 막기 위해 먼저 확인해요
+    IID=$(find_instance "$NAME")
+    if [ -n "$IID" ]; then echo "  → 응답은 오류였지만 인스턴스가 이미 만들어졌어요. 그대로 진행해요"; break; fi
+    if echo "$RES" | grep -Eqi 'RequestException|ConnectTimeout|ConnectionError|timed out|Max retries'; then
+      UNK=0; KR="네트워크 연결 문제, 계속 재시도해요"
+    else
+      UNK=$((UNK+1)); KR="알 수 없는 오류 ${UNK}/5: $(echo "$RES" | grep '"message":' | head -1 | cut -c1-120)"
+      if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dpost "⛔ ${NAME} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
+    fi
   fi
   S=$(( $(date +%s)-T0 ))
   echo "  → $KR (다음 시도 약 ${WAIT}초 뒤)"
@@ -305,7 +332,7 @@ case "$1" in
     shift
     do_create "$1" "$2" "$3" "$4"; RC=$?
     if [ -n "$(find_instance "$4")" ]; then
-      if [ "$5" = "y" ]; then grow_max "$4"; else echo "나중에 ~/oracle.sh 를 다시 실행하면 최대치로 키울 수 있어요"; fi
+      if [ "$5" = "y" ]; then grow_max "$4"; else echo "나중에 oracle.sh를 다시 실행하면 최대치로 키울 수 있어요"; fi
     fi
     exit $RC ;;
   __resize) shift; do_resize "$@"; exit $? ;;
@@ -360,8 +387,10 @@ echo "────────────────────────�
 [ -z "$BOOT_GB" ] && read -r -p "부트 볼륨 GB (50~${FREE_BOOT}, 추천 50 또는 100, Enter=100): " BOOT_GB
 OCPUS="${OCPUS:-2}"; MEM_GB="${MEM_GB:-12}"; BOOT_GB="${BOOT_GB:-100}"
 for v in OCPUS MEM_GB BOOT_GB; do [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v 는 숫자여야 해요: ${!v}"; exit 1; }; done
+OCPUS=$((10#$OCPUS)); MEM_GB=$((10#$MEM_GB)); BOOT_GB=$((10#$BOOT_GB))
 { [ "$OCPUS" -ge 1 ] && [ "$OCPUS" -le "$FREE_OC" ]; } || { echo "OCPU는 1~${FREE_OC} 사이여야 해요 (무료 한도)"; exit 1; }
 { [ "$MEM_GB" -ge 1 ] && [ "$MEM_GB" -le "$FREE_MEM" ]; } || { echo "RAM은 1~${FREE_MEM}GB 사이여야 해요 (무료 한도)"; exit 1; }
+[ "$MEM_GB" -ge "$OCPUS" ] || { echo "RAM은 OCPU 1개당 최소 1GB가 필요해요 (OCPU ${OCPUS}개 → RAM ${OCPUS}GB 이상)"; exit 1; }
 { [ "$BOOT_GB" -ge 50 ] && [ "$BOOT_GB" -le "$FREE_BOOT" ]; } || { echo "부트 볼륨은 50~${FREE_BOOT}GB 사이여야 해요 (무료 한도)"; exit 1; }
 if [ -z "$GROW" ]; then
   if [ "$OCPUS" -ge "$FREE_OC" ] && [ "$MEM_GB" -ge "$FREE_MEM" ] && [ "$BOOT_GB" -ge "$FREE_BOOT" ]; then
