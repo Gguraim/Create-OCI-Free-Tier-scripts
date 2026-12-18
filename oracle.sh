@@ -445,10 +445,36 @@ esac
 [ -z "$CID" ] && { echo "CID 값이 비어 있어요 ($ENV_FILE)"; exit 1; }
 
 OCPUS="${1:-}"; MEM_GB="${2:-}"; BOOT_GB="${3:-}"; NAME="${4:-}"; GROW="${5:-}"
-DEF_NAME="${INSTANCE_NAME:-free-a1}"   # 3번에서 고른 인스턴스가 있으면 그게 기본값이에요
+DEF_NAME="${INSTANCE_NAME:-}"   # 마지막으로 쓴 이름(또는 3번에서 고른 인스턴스)이 기본값이에요
+if [ -z "$DEF_NAME" ] && [ -z "$NAME" ]; then
+  # 저장된 이름이 없으면 계정의 A1 서버를 찾아서, 하나뿐이면 그 이름을 기본값으로 써요
+  A1N=$(oci compute instance list --compartment-id "$CID" --all 2>/dev/null | python3 -c '
+import json, sys
+try:
+    items = json.loads(sys.stdin.read()).get("data") or []
+except Exception:
+    items = []
+for i in items:
+    if isinstance(i, dict) and i.get("shape") == "VM.Standard.A1.Flex" and i.get("lifecycle-state") not in ("TERMINATED", "TERMINATING"):
+        print(i.get("display-name") or "")
+')
+  N_A1=$(printf '%s' "$A1N" | grep -c .)
+  if [ "$N_A1" -eq 1 ]; then
+    DEF_NAME="$A1N"; echo "계정에서 A1 서버를 찾았어요: $DEF_NAME"
+  elif [ "$N_A1" -gt 1 ]; then
+    echo "계정에 A1 서버가 ${N_A1}개 있어요: $(printf '%s' "$A1N" | tr '\n' ',' | sed 's/,/, /g') (./oracle.sh setup 에서 3번으로 고를 수 있어요)"
+  fi
+fi
+DEF_NAME="${DEF_NAME:-free-a1}"
 [ -z "$NAME" ] && [ -n "$PICKED" ] && NAME="$DEF_NAME"
 [ -z "$NAME" ] && read -r -p "인스턴스 이름 [$DEF_NAME]: " NAME
 NAME="${NAME:-$DEF_NAME}"
+# 다음 실행 때 기본값이 되도록 실제로 쓴 이름(찾은 서버 또는 생성을 시작한 서버)을 기억해요
+# (" $ ` \ 가 든 이름은 .env 에 안전하게 못 써서 건너뛰어요)
+remember_name() {
+  [ "$NAME" = "${INSTANCE_NAME:-}" ] && return 0
+  case "$NAME" in *[\"\$\`\\]*) ;; *) set_env_var INSTANCE_NAME "$NAME" ;; esac
+}
 
 EXIST=$(find_instance "$NAME")
 if [ -n "$EXIST" ]; then
@@ -458,6 +484,7 @@ if [ -n "$EXIST" ]; then
   INFO=$(boot_info "$EXIST"); CURBVI="${INFO#* }"
   COCI=$(printf '%.0f' "${COC:-0}"); CMEMI=$(printf '%.0f' "${CMEM:-0}")
   echo "기존 인스턴스를 찾았어요: $NAME (새로 만들지 않고 이 인스턴스를 키워요)"
+  remember_name
   echo "현재: 상태 $ST / ${COCI} OCPU / ${CMEMI}GB RAM / 부트 볼륨 ${CURBVI}GB"
   [ "$ST" != "RUNNING" ] && { echo "RUNNING 상태일 때만 변경할 수 있어요 (현재 $ST)"; exit 1; }
   if [ "$COCI" -ge "$FREE_OC" ] && [ "$CMEMI" -ge "$FREE_MEM" ] && [ "$CURBVI" -ge "$FREE_BOOT" ]; then
@@ -505,6 +532,7 @@ if [ -z "$GROW" ]; then
 fi
 [ "$GROW" = "Y" ] && GROW="y"
 [ "$GROW" != "y" ] && GROW="n"
+remember_name
 echo "생성 설정: ${NAME} / ${OCPUS} OCPU / ${MEM_GB}GB / 부트 ${BOOT_GB}GB / 생성 후 최대치로 키우기: ${GROW}"
 LOG="$BASE/oracle.log"
 if [ -t 1 ]; then

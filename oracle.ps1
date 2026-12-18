@@ -447,16 +447,28 @@ switch ($cmd) {
   '__grow' { if (Grow-Max ([string]$args[1])) { exit 0 } else { exit 1 } }
 }
 
-$defName = 'free-a1'; if ($script:C['INSTANCE_NAME']) { $defName = $script:C['INSTANCE_NAME'] }   # 3번에서 고른 인스턴스가 있으면 그게 기본값이에요
+$defName = [string]$script:C['INSTANCE_NAME']   # 마지막으로 쓴 이름(또는 3번에서 고른 인스턴스)이 기본값이에요
 $name = ''; if ($args.Count -ge 4) { $name = [string]$args[3] }
+if (-not $defName -and -not $name) {
+  # 저장된 이름이 없으면 계정의 A1 서버를 찾아서, 하나뿐이면 그 이름을 기본값으로 써요
+  $r = Invoke-Oci @('compute', 'instance', 'list', '--compartment-id', $script:C['CID'], '--all'); $j = ParseJson $r.Out
+  $a1 = @(); if ($r.Code -eq 0 -and $j -and $j.data) { $a1 = @($j.data | Where-Object { $_.shape -eq 'VM.Standard.A1.Flex' -and $_.'lifecycle-state' -ne 'TERMINATED' -and $_.'lifecycle-state' -ne 'TERMINATING' }) }
+  if ($a1.Count -eq 1) { $defName = [string]$a1[0].'display-name'; Write-Host "계정에서 A1 서버를 찾았어요: $defName" }
+  elseif ($a1.Count -gt 1) { Write-Host ("계정에 A1 서버가 {0}개 있어요: {1} (.\oracle.ps1 setup 에서 3번으로 고를 수 있어요)" -f $a1.Count, (($a1 | ForEach-Object { $_.'display-name' }) -join ', ')) }
+}
+if (-not $defName) { $defName = 'free-a1' }
 if (-not $name -and $script:Picked) { $name = $defName }
 if (-not $name) { $name = Read-Host "인스턴스 이름 [$defName]" }
 if (-not $name) { $name = $defName }
+# 다음 실행 때 기본값이 되도록 실제로 쓴 이름(찾은 서버 또는 생성을 시작한 서버)을 기억해요
+# (" $ ` \ 가 든 이름은 .env 에 안전하게 못 써서 건너뛰어요)
+function Remember-Name { if ($name -cne [string]$script:C['INSTANCE_NAME'] -and $name -notmatch '["$`\\]') { Set-EnvVar 'INSTANCE_NAME' $name } }
 $exist = Find-Instance $name
 if ($exist) {
   $d = Get-Inst $exist; $b = Get-Boot $exist
   $coc = [int][math]::Round([double]$d.'shape-config'.ocpus); $cmem = [int][math]::Round([double]$d.'shape-config'.'memory-in-gbs')
   Write-Host "기존 인스턴스를 찾았어요: $name (새로 만들지 않고 이 인스턴스를 키워요)"
+  Remember-Name
   Write-Host "현재: 상태 $($d.'lifecycle-state') / ${coc} OCPU / ${cmem}GB RAM / 부트 볼륨 $($b.Size)GB"
   if ($d.'lifecycle-state' -ne 'RUNNING') { Write-Host "RUNNING 상태일 때만 변경할 수 있어요 (현재 $($d.'lifecycle-state'))"; exit 1 }
   if ($coc -ge $FREE_OC -and $cmem -ge $FREE_MEM -and $b.Size -ge $FREE_BOOT) { Write-Host '이미 무료 한도 최대치예요.'; exit 0 }
@@ -486,5 +498,6 @@ if (-not ($oc -ge $FREE_OC -and $mem -ge $FREE_MEM -and $boot -ge $FREE_BOOT)) {
   $gq = Read-Host "생성이 끝나면 최대치($FREE_OC / ${FREE_MEM}GB / ${FREE_BOOT}GB)로 바로 키울까요? [y/N]"
   if ($gq -eq 'y' -or $gq -eq 'Y') { $grow = 'y' }
 }
+Remember-Name
 Write-Host "생성 설정: $name / $oc OCPU / ${mem}GB / 부트 ${boot}GB / 생성 후 최대치로 키우기: $grow"
 Start-Background @('__create', "$oc", "$mem", "$boot", $name, $grow) (Join-Path $PSScriptRoot 'oracle.log')
