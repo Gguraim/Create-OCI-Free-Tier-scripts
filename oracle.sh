@@ -307,8 +307,27 @@ except Exception: print("")')
   fi
 }
 
+# Discord 상태 메시지 (메시지 한 개를 계속 고쳐요)
+#   서버: 이름 (사양) / 시도: N회 | 경과: 1h 12m / 마지막 결과: ... / 갱신: 12-16 15:58:55 KST
+#   결과가 여러 줄이면 "마지막 결과:" 다음 줄부터 "| 항목" 으로 한 줄씩 보여 줘요
+dstatus() {
+  local S EL R
+  S=$(( $(date +%s) - T0 ))
+  if [ "$S" -ge 3600 ]; then EL="$((S/3600))h $((S%3600/60))m"; else EL="$((S/60))m"; fi
+  case "$1" in *$'\n'*) R=$'\n'"$1" ;; *) R=" $1" ;; esac
+  dpost "서버: ${DS_TITLE}
+시도: ${N}회 | 경과: ${EL}
+마지막 결과:${R}
+갱신: $(TZ=KST-9 date '+%m-%d %H:%M:%S') KST"
+}
+# 접속 안내 (세 줄): | 상태 RUNNING / | 공인 IP x / | ssh -i oracle_pz ubuntu@x
+conn_info() {
+  printf '| 상태 %s\n| 공인 IP %s\n| ssh -i %s ubuntu@%s' "$1" "${2:-확인 못 함}" "$(basename "${SSH_KEY_FILE%.pub}")" "${2:-<공인 IP>}"
+}
+
 do_create() (
 OC="$1"; MEM="$2"; BOOT="$3"; NAME="$4"
+DS_TITLE="${NAME} (${OC} OCPU / ${MEM}GB / 볼륨 ${BOOT}GB)"
 MSG_ID=""; T0=$(date +%s); N=0; WAIT=60; MAXW=300; UNK=0
 for v in CID AD SUBNET_ID SSH_KEY_FILE; do
   [ -z "${!v}" ] && { echo "$v 값이 비어 있어요 ($ENV_FILE 확인)"; exit 1; }
@@ -316,7 +335,7 @@ done
 IMG=$(oci compute image list --compartment-id "$CID" --operating-system "Canonical Ubuntu" --operating-system-version "22.04" --shape "VM.Standard.A1.Flex" --sort-by TIMECREATED --sort-order DESC --query 'data[0].id' --raw-output 2>/dev/null)
 { [ -z "$IMG" ] || [ "$IMG" = "null" ]; } && { echo "Ubuntu 이미지를 못 찾았어요"; exit 1; }
 echo "이미지: $IMG"
-dpost "🔄 ${NAME} 생성 시작 (${OC} OCPU / ${MEM}GB / 부트 ${BOOT}GB)"
+dstatus "생성 시작"
 while true; do
   N=$((N+1)); H=$((10#$(date +%H)))
   if [ "$H" -ge 2 ] && [ "$H" -lt 6 ]; then BASE=25; else BASE=60; fi
@@ -333,7 +352,7 @@ while true; do
     WAIT=$((WAIT-10)); [ "$WAIT" -lt "$BASE" ] && WAIT=$BASE; UNK=0
     KR="서버 자리가 없어요(Out of host capacity), 계속 재시도해요"
   elif echo "$RES" | grep -qi "LimitExceeded"; then
-    echo "한도 초과로 중단: $RES"; dpost "⛔ ${NAME} 생성 중단: 무료 한도 초과(LimitExceeded)"; exit 1
+    echo "한도 초과로 중단: $RES"; dstatus "중단 - 무료 한도 초과(LimitExceeded)"; exit 1
   else
     # 응답이 오류여도(타임아웃 등) 실제로는 만들어졌을 수 있어요. 중복 생성을 막기 위해 먼저 확인해요
     IID=$(find_instance "$NAME")
@@ -342,15 +361,16 @@ while true; do
       UNK=0; KR="네트워크 연결 문제, 계속 재시도해요"
     else
       UNK=$((UNK+1)); KR="알 수 없는 오류 ${UNK}/5: $(echo "$RES" | grep '"message":' | head -1 | cut -c1-120)"
-      if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dpost "⛔ ${NAME} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
+      if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dstatus "중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
     fi
   fi
   S=$(( $(date +%s)-T0 ))
   echo "  → $KR (다음 시도 약 ${WAIT}초 뒤)"
-  dpost "⏳ ${NAME} 생성 대기 중 | 시도 ${N}회 | 경과 $((S/3600))시간 $((S%3600/60))분 | 마지막 결과: ${KR}"
+  dstatus "$KR"
   sleep $((WAIT + RANDOM % 15))
 done
 echo "생성 요청 성공! 실행 상태를 기다려요..."
+dstatus "생성 요청 성공, 실행(RUNNING)을 기다리는 중"
 ST=""
 for i in $(seq 1 60); do
   ST=$(oci compute instance get --instance-id "$IID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
@@ -362,7 +382,7 @@ for i in $(seq 1 30); do
   { [ -n "$IP" ] && [ "$IP" != "null" ]; } && break; IP=""; sleep 10
 done
 echo "공인 IP: $IP"
-dpost "✅ ${NAME} 생성 완료 | 상태 ${ST} | 공인 IP ${IP} | ssh -i ${SSH_KEY_FILE%.pub} ubuntu@${IP}"
+dstatus "$(conn_info "$ST" "$IP")"
 exit 0
 )
 
@@ -371,7 +391,10 @@ OC="${1:-4}"; MEM="${2:-24}"; NAME="${ORACLE_NAME:-free-a1}"
 MSG_ID=""; T0=$(date +%s); N=0; WAIT=15; UNK=0
 IID=$(find_instance "$NAME")
 [ -z "$IID" ] && { echo "인스턴스를 못 찾았어요: $NAME"; exit 1; }
-dpost "🔄 ${NAME} 사양 변경 시작 → ${OC} OCPU / ${MEM}GB (재부팅돼요)"
+CO0=$(oci compute instance get --instance-id "$IID" --query 'data."shape-config".ocpus' --raw-output 2>/dev/null)
+CM0=$(oci compute instance get --instance-id "$IID" --query 'data."shape-config"."memory-in-gbs"' --raw-output 2>/dev/null)
+DS_TITLE="${NAME} ($(printf '%.0f' "${CO0:-0}") OCPU / $(printf '%.0f' "${CM0:-0}")GB → ${OC} OCPU / ${MEM}GB)"
+dstatus "사양 변경 시작 (재부팅돼요)"
 while true; do
   N=$((N+1)); echo "[$(date '+%F %T')] 사양 변경 시도 $N"
   RES=$(oci compute instance update --instance-id "$IID" --shape-config "{\"ocpus\":$OC,\"memoryInGBs\":$MEM}" --force 2>&1)
@@ -383,17 +406,18 @@ while true; do
   elif echo "$RES" | grep -Eqi "being modified|Conflict"; then
     WAIT=20; UNK=0; KR="다른 변경이 진행 중이에요"
   elif echo "$RES" | grep -qi "LimitExceeded"; then
-    echo "한도 초과: $RES"; dpost "⛔ ${NAME} 사양 변경 중단: 한도 초과(LimitExceeded)"; exit 1
+    echo "한도 초과: $RES"; dstatus "중단 - 한도 초과(LimitExceeded)"; exit 1
   else
     UNK=$((UNK+1)); KR="알 수 없는 오류 ${UNK}/5: $(echo "$RES" | grep '"message":' | head -1 | cut -c1-120)"
-    if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dpost "⛔ ${NAME} 사양 변경 중단: 알 수 없는 오류 5번 연속"; exit 1; fi
+    if [ "$UNK" -ge 5 ]; then echo "$RES" | tail -15; dstatus "중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; exit 1; fi
   fi
   S=$(( $(date +%s)-T0 ))
   echo "  → $KR (약 ${WAIT}초 뒤 재시도)"
-  dpost "⏳ ${NAME} 사양 변경 대기 | 시도 ${N}회 | 경과 $((S/60))분 | 마지막 결과: ${KR}"
+  dstatus "$KR"
   sleep $((WAIT + RANDOM % 10))
 done
 echo "변경 요청 성공! 적용을 기다려요..."
+dstatus "변경 요청 성공, 적용(재부팅)을 기다리는 중"
 ST=""; CO=""
 for i in $(seq 1 60); do
   ST=$(oci compute instance get --instance-id "$IID" --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
@@ -402,7 +426,12 @@ for i in $(seq 1 60); do
   [ "$ST" = "STOPPED" ] && oci compute instance action --action START --instance-id "$IID" > /dev/null 2>&1
   { [ "$ST" = "RUNNING" ] && [ "$CO" = "$OC" ]; } && break; sleep 15
 done
-dpost "✅ ${NAME} 사양 변경 완료 | ${CO} OCPU / ${MEM}GB | 상태 ${ST}"
+IP=$(oci compute instance list-vnics --instance-id "$IID" --query 'data[0]."public-ip"' --raw-output 2>/dev/null); [ "$IP" = "null" ] && IP=""
+if [ "$ST" = "RUNNING" ] && [ "$CO" = "$OC" ]; then
+  dstatus "| 사양 변경 완료 (${CO} OCPU / ${MEM}GB)"$'\n'"$(conn_info "$ST" "$IP")"
+else
+  dstatus "적용을 확인하지 못했어요 (지금 ${CO} OCPU, 상태 ${ST}). 콘솔에서 확인하세요"
+fi
 exit 0
 )
 

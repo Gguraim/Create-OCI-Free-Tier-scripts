@@ -66,6 +66,22 @@ function Dpost([string]$text) {
   } catch { }
 }
 function Notify([string]$text) { $save = $script:MsgId; $script:MsgId = ''; Dpost $text; $script:MsgId = $save }
+# Discord 상태 메시지 (메시지 한 개를 계속 고쳐요)
+#   서버: 이름 (사양) / 시도: N회 | 경과: 1h 12m / 마지막 결과: ... / 갱신: 12-16 15:58:55 KST
+#   결과가 여러 줄이면 "마지막 결과:" 다음 줄부터 "| 항목" 으로 한 줄씩 보여 줘요
+function Dstatus([string]$title, [int]$n, [datetime]$t0, [string]$result) {
+  $el = (Get-Date) - $t0
+  if ($el.TotalHours -ge 1) { $els = '{0}h {1}m' -f [int][math]::Floor($el.TotalHours), $el.Minutes } else { $els = '{0}m' -f [int][math]::Floor($el.TotalMinutes) }
+  if ($result.Contains("`n")) { $r = "`n" + $result } else { $r = ' ' + $result }
+  $kst = [DateTime]::UtcNow.AddHours(9).ToString('MM-dd HH:mm:ss')
+  Dpost ("서버: {0}`n시도: {1}회 | 경과: {2}`n마지막 결과:{3}`n갱신: {4} KST" -f $title, $n, $els, $r, $kst)
+}
+# 접속 안내 (세 줄): | 상태 RUNNING / | 공인 IP x / | ssh -i oracle_pz ubuntu@x
+function Conn-Info([string]$st, [string]$ip) {
+  $k = Split-Path -Leaf ($script:C['SSH_KEY_FILE'] -replace '\.pub$', '')
+  $ipShow = $ip; $ipSsh = $ip; if (-not $ip) { $ipShow = '확인 못 함'; $ipSsh = '<공인 IP>' }
+  return "| 상태 $st`n| 공인 IP $ipShow`n| ssh -i $k ubuntu@$ipSsh"
+}
 
 # A1 인스턴스를 조회해서 고르게 해요. 반환: @{Id; Name; Ad} / 'none'(고를 수 있는 A1 인스턴스 없음) / $null(조회 실패)
 function Pick-Instance([string]$cid) {
@@ -307,7 +323,10 @@ function Do-Resize([int]$oc, [int]$mem, [string]$name) {
   $script:MsgId = ''; $t0 = Get-Date; $n = 0; $wait = 15; $unk = 0
   $iid = Find-Instance $name
   if (-not $iid) { Write-Host "인스턴스를 못 찾았어요: $name"; return $false }
-  Dpost "🔄 ${name} 사양 변경 시작 → ${oc} OCPU / ${mem}GB (재부팅돼요)"
+  $d0 = Get-Inst $iid; $co0 = 0; $cm0 = 0
+  if ($d0) { $co0 = [int][math]::Round([double]$d0.'shape-config'.ocpus); $cm0 = [int][math]::Round([double]$d0.'shape-config'.'memory-in-gbs') }
+  $title = "$name ($co0 OCPU / ${cm0}GB → $oc OCPU / ${mem}GB)"
+  Dstatus $title $n $t0 '사양 변경 시작 (재부팅돼요)'
   while ($true) {
     $n++; Write-Host ("[{0}] 사양 변경 시도 {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $n)
     $sc = Json-Arg @{ ocpus = $oc; memoryInGBs = $mem }
@@ -318,18 +337,18 @@ function Do-Resize([int]$oc, [int]$mem, [string]$name) {
     elseif ($o -match '"status":\s*429|TooManyRequests') { $wait = [Math]::Min($wait * 2, 120); $unk = 0; $kr = '요청이 너무 많아요(429)' }
     elseif ($o -match 'Out of host capacity') { $wait = 15; $unk = 0; $kr = '서버 자리가 없어요(Out of host capacity)' }
     elseif ($o -match 'being modified|Conflict') { $wait = 20; $unk = 0; $kr = '다른 변경이 진행 중이에요' }
-    elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과: $o"; Dpost "⛔ ${name} 사양 변경 중단: 한도 초과(LimitExceeded)"; return $false }
+    elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과: $o"; Dstatus $title $n $t0 '중단 - 한도 초과(LimitExceeded)'; return $false }
     else {
       $unk++; $msg = ([regex]::Match($o, '"message":[^\n]*')).Value; if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) }
       $kr = "알 수 없는 오류 $unk/5: $msg"
-      if ($unk -ge 5) { Write-Host $o; Dpost "⛔ ${name} 사양 변경 중단: 알 수 없는 오류 5번 연속"; return $false }
+      if ($unk -ge 5) { Write-Host $o; Dstatus $title $n $t0 '중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요'; return $false }
     }
-    $s = [int]((Get-Date) - $t0).TotalMinutes
     Write-Host "  → $kr (약 ${wait}초 뒤 재시도)"
-    Dpost "⏳ ${name} 사양 변경 대기 | 시도 ${n}회 | 경과 ${s}분 | 마지막 결과: ${kr}"
+    Dstatus $title $n $t0 $kr
     Start-Sleep -Seconds ($wait + (Get-Random -Maximum 10))
   }
   Write-Host '변경 요청 성공! 적용을 기다려요...'
+  Dstatus $title $n $t0 '변경 요청 성공, 적용(재부팅)을 기다리는 중'
   $st = ''; $co = 0
   for ($i = 0; $i -lt 60; $i++) {
     $d = Get-Inst $iid
@@ -338,7 +357,10 @@ function Do-Resize([int]$oc, [int]$mem, [string]$name) {
     if ($st -eq 'RUNNING' -and $co -eq $oc) { break }
     Start-Sleep -Seconds 15
   }
-  Dpost "✅ ${name} 사양 변경 완료 | ${co} OCPU / ${mem}GB | 상태 ${st}"
+  $ip = ''; $v = Invoke-Oci @('compute', 'instance', 'list-vnics', '--instance-id', $iid); $vj = ParseJson $v.Out
+  if ($vj -and $vj.data -and $vj.data[0].'public-ip') { $ip = [string]$vj.data[0].'public-ip' }
+  if ($st -eq 'RUNNING' -and $co -eq $oc) { Dstatus $title $n $t0 ("| 사양 변경 완료 ($co OCPU / ${mem}GB)`n" + (Conn-Info $st $ip)) }
+  else { Dstatus $title $n $t0 "적용을 확인하지 못했어요 (지금 $co OCPU, 상태 $st). 콘솔에서 확인하세요" }
   return $true
 }
 
@@ -349,7 +371,8 @@ function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
   $j = ParseJson $r.Out
   if (-not $j -or -not $j.data) { Write-Host 'Ubuntu 이미지를 못 찾았어요'; return $false }
   $img = $j.data[0].id; Write-Host "이미지: $img"
-  Dpost "🔄 ${name} 생성 시작 (${oc} OCPU / ${mem}GB / 부트 ${boot}GB)"
+  $title = "$name ($oc OCPU / ${mem}GB / 볼륨 ${boot}GB)"
+  Dstatus $title $n $t0 '생성 시작'
   while ($true) {
     $n++; $h = (Get-Date).Hour
     $base = 60; if ($h -ge 2 -and $h -lt 6) { $base = 25 }
@@ -362,7 +385,7 @@ function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
     if ($o -match '"lifecycle-state":') { $iid = ([regex]::Match($o, 'ocid1\.instance[^"]*')).Value; break }
     elseif ($o -match '"status":\s*429|TooManyRequests') { $wait = [Math]::Min($wait + 30, 300); $unk = 0; $kr = '요청이 너무 많아요(429), 간격을 늘려요' }
     elseif ($o -match 'Out of host capacity') { $wait = [Math]::Max($wait - 10, $base); $unk = 0; $kr = '서버 자리가 없어요(Out of host capacity), 계속 재시도해요' }
-    elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과로 중단: $o"; Dpost "⛔ ${name} 생성 중단: 무료 한도 초과(LimitExceeded)"; return $false }
+    elseif ($o -match 'LimitExceeded') { Write-Host "한도 초과로 중단: $o"; Dstatus $title $n $t0 '중단 - 무료 한도 초과(LimitExceeded)'; return $false }
     else {
       # 응답이 오류여도(타임아웃 등) 실제로는 만들어졌을 수 있어요. 중복 생성을 막기 위해 먼저 확인해요
       $found = Find-Instance $name
@@ -371,15 +394,15 @@ function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
       else {
         $unk++; $msg = ([regex]::Match($o, '"message":[^\n]*')).Value; if ($msg.Length -gt 120) { $msg = $msg.Substring(0, 120) }
         $kr = "알 수 없는 오류 $unk/5: $msg"
-        if ($unk -ge 5) { Write-Host $o; Dpost "⛔ ${name} 생성 중단: 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요"; return $false }
+        if ($unk -ge 5) { Write-Host $o; Dstatus $title $n $t0 '중단 - 알 수 없는 오류가 5번 연속이에요. 로그를 확인하세요'; return $false }
       }
     }
-    $el = (Get-Date) - $t0
     Write-Host "  → $kr (다음 시도 약 ${wait}초 뒤)"
-    Dpost ("⏳ {0} 생성 대기 중 | 시도 {1}회 | 경과 {2}시간 {3}분 | 마지막 결과: {4}" -f $name, $n, [int][math]::Floor($el.TotalHours), $el.Minutes, $kr)
+    Dstatus $title $n $t0 $kr
     Start-Sleep -Seconds ($wait + (Get-Random -Maximum 15))
   }
   Write-Host '생성 요청 성공! 실행 상태를 기다려요...'
+  Dstatus $title $n $t0 '생성 요청 성공, 실행(RUNNING)을 기다리는 중'
   $st = ''
   for ($i = 0; $i -lt 60; $i++) { $d = Get-Inst $iid; if ($d) { $st = $d.'lifecycle-state' }; if ($st -eq 'RUNNING') { break }; Start-Sleep -Seconds 10 }
   $ip = ''
@@ -389,8 +412,7 @@ function Do-Create([int]$oc, [int]$mem, [int]$boot, [string]$name) {
     Start-Sleep -Seconds 10
   }
   Write-Host "공인 IP: $ip"
-  $priv = $script:C['SSH_KEY_FILE'] -replace '\.pub$', ''
-  Dpost "✅ ${name} 생성 완료 | 상태 ${st} | 공인 IP ${ip} | ssh -i ${priv} ubuntu@${ip}"
+  Dstatus $title $n $t0 (Conn-Info $st $ip)
   return $true
 }
 
